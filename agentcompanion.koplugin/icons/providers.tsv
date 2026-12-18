@@ -1,0 +1,64 @@
+codex	Codex
+claudeAgent	Claude Code
+cursor	Grok Build (cursor)
+acp-grok-build	Grok Build (legacy ACP)
+fx	fx
+kiro	Kiro
+muse	Muse Code
+pi	Pi
+opencode	OpenCode
+antigravity	Antigravity
+acpRegistry	ACP Registry
+hermes	Hermes
+gemini	Gemini
+codex	OpenAI
+anthropic	Anthropic
+openrouter	OpenRouter
+ollama	Ollama
+generic	Custom / unknown
+acp-amp-acp	Amp
+acp-antigravity-acp	Google Antigravity
+acp-auggie	Auggie CLI
+acp-autohand	Autohand Code
+acp-bob	Bob
+acp-claude-acp	Claude Agent
+acp-cline	Cline
+acp-codebuddy-code	Codebuddy Code
+acp-codex-acp	Codex
+acp-cortex-code	Cortex Code
+acp-corust-agent	Corust Agent
+acp-crow-cli	crow-cli
+acp-cursor	Cursor
+acp-deepagents	DeepAgents
+acp-devin	Devin
+acp-dimcode	DimCode
+acp-dirac	Dirac
+acp-factory-droid	Factory Droid
+acp-fast-agent	fast-agent
+acp-gemini	Gemini CLI
+acp-github-copilot-cli	GitHub Copilot
+acp-gitlab-duo	GitLab Duo
+acp-glm-acp-agent	GLM Agent
+acp-goose	goose
+acp-grok-build	Grok Build
+acp-harn	Harn
+acp-junie	Junie
+acp-kilo	Kilo
+acp-kimchi	Kimchi
+acp-kimi	Kimi CLI (Legacy)
+acp-kimi-code	Kimi Code
+acp-kiro	Kiro CLI
+acp-minimax-code	MiniMax Code
+acp-minion-code	Minion Code
+acp-mistral-vibe	Mistral Vibe
+acp-muse-code	Muse Code
+acp-nova	Nova
+acp-opencode	OpenCode
+acp-opencode-v2	OpenCode (legacy ID)
+acp-pi-acp	pi ACP
+acp-poolside	Poolside
+acp-qoder	Qoder CLI
+acp-qwen-code	Qwen Code
+acp-sigit	siGit Code
+acp-stakpak	Stakpak
+acp-vtcode	VT Code

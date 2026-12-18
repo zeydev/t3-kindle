@@ -1,0 +1,32 @@
+# Secrets - never commit
+token.txt
+t3_bearer.txt
+t3_bearer.expired.txt
+agentcompanion.koplugin/config.lua
+
+# Runtime state / caches
+companion-cache/
+*.log
+__pycache__/
+*.pyc
+fb-temp.raw
+agent-shot.png
+shot-*.png
+autotest-flag.lua
+-p/
+mkdir/
+_prof*.py
+create-task-result.txt
+firewall-result*.txt
+manual-run.log
+staging-tailscale/
+companion-guard.lock
+
+companion-stop.flag
+t3_bearer.*.tmp
+kindle-transfer/
+
+listen-ip.txt
+listen-ip.tmp
+tests/ui-compare/
+autotest-result.txt
