@@ -26,6 +26,6 @@ The proxy address points to the Kindle itself. The PC address goes in `base_url`
 
 Restart KOReader, open **Tools > T3 Kindle** and tap **Refresh**. To verify remote access, try a phone hotspot instead of your home Wi-Fi. Check for a fresh thread update, since the sidebar can show a cached list while offline.
 
-If refresh fails, check that both devices are online in Tailscale, the Kindle proxy is listening on port 1056 and the tailnet allows the Kindle to reach the PC's companion port. The plugin will not retry directly when the proxy fails. To switch to LAN, rerun Install.cmd, explicitly accept clear text on trusted Private Wi-Fi and replace the generated configuration. For custom configurations, change the IP and remove the proxy line. Restart KOReader.
+If refresh fails, check that both devices are online in Tailscale, the Kindle proxy is listening on port 1056 and the tailnet allows the Kindle to reach the PC's companion port. The plugin will not retry directly when the proxy fails. To switch to LAN, run **Install.cmd** on Windows or choose **Install** in **T3 Kindle.command** on Mac. Accept clear text only on trusted home Wi-Fi and replace the generated configuration. On Windows, use a Private network profile. For custom configurations, change the IP and remove the proxy line. Restart KOReader.
 
 Changing the URL switches the local draft and cache location. See [drafts and cached data](docs/guide.md#drafts-and-cached-data).

@@ -48,7 +48,7 @@ Do not copy the whole PC installation to the Kindle. The transfer folder contain
 
 ## 4. Open T3 Kindle for the first time
 
-1. Safely eject and disconnect USB. Connect the Kindle to the PC's Wi-Fi and reopen KOReader.
+1. Safely eject and disconnect USB. Connect the Kindle to Wi-Fi and reopen KOReader. For Tailscale, enable the VPN on both devices. They can use different networks. For direct LAN, connect both devices to the same trusted home network.
 2. On a touchscreen, tap near the top center or swipe down from the top to reveal the menu. On a button-only device, try its menu key. See the [KOReader user guide](https://koreader.rocks/user_guide/) for navigation and custom tap zones.
 3. Open the **Tools** tab and choose **T3 Kindle**. The separate **T3 Kindle - Provider icons** entry is an offline gallery.
 4. Tap **Refresh**. Open a familiar conversation and use the left and right margins to turn pages. **Back** returns to the thread list. **Close** returns to KOReader.

@@ -42,7 +42,9 @@ Click any photo to see it at full size.
 
 **New to KOReader?** [Start with the Kindle guide](docs/koreader.md). It explains how to check compatibility, install the right KOReader build and find the Tools menu. T3 Kindle requires a Kindle that can already run KOReader.
 
-**Already using KOReader?** [Download T3-Kindle.zip](https://github.com/zeydev/t3-kindle/releases/latest/download/T3-Kindle.zip) · [Release notes](https://github.com/zeydev/t3-kindle/releases/latest) · [Manual setup](docs/manual-install.md)
+**Already using KOReader?** [Download T3-Kindle.zip](https://github.com/zeydev/t3-kindle/releases/latest/download/T3-Kindle.zip) · [Release notes](https://github.com/zeydev/t3-kindle/releases/latest) · [Manual Windows setup](docs/manual-install.md)
+
+Under **Assets**, choose **T3-Kindle.zip** and **T3-Kindle.zip.sha256**. Skip GitHub's automatic **Source code (zip)** download.
 
 You'll need Windows or macOS running [T3 Code](https://t3.codes/) with [Python 3.11 or newer](https://www.python.org/downloads/), a USB data cable and a Wi-Fi connection. The Paperwhite 5 is the only model previously tested on hardware. See [other Kindle models and offline tests](docs/kindle-compatibility.md).
 
@@ -57,7 +59,7 @@ Move the extracted folder to your home folder, open T3 Code, then double-click *
 
 ### Windows
 
-1. **Prepare the PC.** Open T3 Code and confirm you can view your threads. Extract the ZIP into a permanent folder such as `C:\T3-Kindle`. Keep the folder there because Windows starts the companion from it at sign-in.
+1. **Prepare the PC.** Open T3 Code and confirm you can view your threads. Enter `%LOCALAPPDATA%` in the File Explorer address bar, create a private folder named `T3-Kindle` there and extract the ZIP into it. Keep the folder there because Windows starts the companion from it at sign-in.
 2. **Connect the Kindle.** Exit KOReader and plug the Kindle into the PC. Double-click **Install.cmd** in the extracted folder as your usual Windows user.
 3. **Follow the prompts.** Confirm the installation folder and your Kindle drive. On first use, approve a 30-day T3 session. Windows may request administrator permission for the firewall. Keep the recommended Tailscale connection or explicitly select trusted LAN. If there's no drive letter, choose [manual USB transfer](docs/koreader.md#manual-transfer).
 4. **Check the connection.** Eject the Kindle, start KOReader and enable Tailscale or join the same trusted Wi-Fi. Open **Tools > T3 Kindle**, tap **Refresh** and open a familiar thread. No test prompt is needed.
@@ -69,10 +71,12 @@ Move the extracted folder to your home folder, open T3 Code, then double-click *
 Help me install T3 Kindle from https://github.com/zeydev/t3-kindle.
 Read the README and docs/koreader.md first. Check whether I have a
 compatible Kindle running KOReader, Windows or macOS, Python and T3 Code.
-Walk me through the official release and Install.cmd. Ask me before
-creating credentials, changing Startup or firewall rules, or copying
+Help me verify T3-Kindle.zip against its release checksum. On Windows,
+use Install.cmd and then Check-Setup.cmd. On Mac, follow docs/macos.md
+and use T3 Kindle.command for Install and then Check setup. Ask me before
+creating credentials, changing login items or firewall rules, or copying
 files to a device. Keep existing settings. Never print private URLs,
-tokens or thread content. Check the result with Check-Setup.cmd.
+tokens or thread content.
 Do not send a prompt, change a thread or modify Kindle firmware.
 ```
 
@@ -106,7 +110,7 @@ On macOS, reopen **T3 Kindle.command** and select the matching action. The launc
 | What you see | What to check |
 | --- | --- |
 | No T3 Kindle menu | Check the [folder layout](docs/koreader.md#manual-transfer) and restart KOReader. |
-| Offline or connection failed | Wake the PC and open T3 Code. Run **Check-Setup.cmd**. Check that Wi-Fi permits connections between devices. A cached list can appear offline. |
+| Offline or connection failed | Wake the computer and open T3 Code. Run **Check-Setup.cmd** on Windows or choose **Check setup** in **T3 Kindle.command** on Mac. Check that both devices can reach each other over Tailscale or your home network. A cached list can appear offline. |
 | Threads load but actions fail | Check your T3 profile and [renew the PC session](docs/guide.md#renew-the-pc-session). |
 | Missing model settings | Check the provider in T3 Code, then tap **Refresh models** on the Kindle. |
 | Old version still running | Follow the [update steps](docs/guide.md#update-an-installation), including the first upgrade from an older guard. |

@@ -55,24 +55,26 @@ Older unprefixed `draft-*.txt` files stay on disk. To recover one, open the file
 
 ## Renew the PC session
 
-On Mac, use the [Mac menu](macos.md) for renewal, updates and removal. The commands below are for Windows.
+On Mac, open [T3 Kindle.command](macos.md) and choose **Renew session**.
 
-Open T3 Code, then run **Renew-Session.cmd** in your installation folder. Confirm the request for a 30-day session. The wizard checks that T3 returns its provider configuration before replacing `t3_bearer.txt`. If validation fails, the old file stays in place. The session grants thread read and operation permissions and diagnostic read access.
+On Windows, open T3 Code and run **Renew-Session.cmd** in your installation folder. Confirm the request for a 30-day session. The wizard checks that T3 returns its provider configuration before replacing `t3_bearer.txt`. If validation fails, the old file stays in place. The session grants thread read and operation permissions and diagnostic read access.
 
 Renewal leaves `token.txt` and your Kindle configuration unchanged. It does not revoke old sessions. To review active sessions, use `t3 auth session list`. See `t3 auth session revoke --help` for revoking a specific session. If the CLI is outside your PATH, use `& "$HOME\.t3\bin\t3.cmd"` in PowerShell for the default profile.
 
 ## Update an installation
 
 1. Back up `token.txt`, `t3_bearer.txt` and the Kindle's `config.lua` privately. Let current transfers finish.
-2. Download the [latest ZIP](https://github.com/zeydev/t3-kindle/releases/latest/download/T3-Kindle.zip). Extract its contents directly over the existing files. The ZIP excludes your private settings. Check that you have one installation folder, without a nested copy.
-3. Open T3 Code. Exit KOReader and connect the Kindle. Run **Update.cmd** from the installation folder. It restarts this installation's companion. If the older guard doesn't respond to the stop request, sign out of Windows and back in, reopen T3 Code and retry the update.
+2. Download the [latest ZIP](https://github.com/zeydev/t3-kindle/releases/latest/download/T3-Kindle.zip). [Verify the download](../SECURITY.md#verify-the-download), then merge the contents into the existing folder. On Mac, avoid replacing the entire folder in Finder. The ZIP excludes your private settings. Check that you have one installation folder, without a nested copy.
+3. Open T3 Code. Exit KOReader and connect the Kindle. On Mac, choose **Update** in **T3 Kindle.command**. On Windows, run **Update.cmd** from the installation folder. It restarts this installation's companion. On Windows, if the older guard doesn't respond to the stop request, sign out of Windows and back in, reopen T3 Code and retry the update.
 4. Confirm the correct USB drive or [transfer manually](koreader.md#manual-transfer). Eject, restart KOReader and refresh the sidebar.
 
-The wizard preserves custom configurations. For an installer-generated configuration, it offers to replace an outdated address or token. If your address changes often, consider reserving your PC's LAN address in your router. For custom setups, check your own configuration. Run Install.cmd again whenever the selected PC address changes.
+The wizard preserves custom configurations. For an installer-generated configuration, it offers to replace an outdated address or token. If your address changes often, consider reserving your PC's LAN address in your router. For custom setups, check your own configuration. If the address changes, run **Install.cmd** on Windows or choose **Install** in **T3 Kindle.command** on Mac.
 
 ## Remove T3 Kindle
 
-Run **Uninstall.cmd** from the original folder. Confirm the stop request and removal of this installation's Startup shortcut. Choose whether to remove firewall rules owned by this installer. Existing rules without the installer label are left in place. Review those separately in Windows Firewall.
+On Mac, open **T3 Kindle.command** in the original folder and choose **Uninstall** to remove the login agent.
+
+On Windows, run **Uninstall.cmd** from the original folder. Confirm the stop request and removal of this installation's Startup shortcut. Choose whether to remove firewall rules owned by this installer. Existing rules without the installer label are left in place. Review those separately in Windows Firewall.
 
 With the correct USB drive selected, you can disable the plugin by renaming its directory. This keeps its configuration on the device. For portable devices, exit KOReader and move `agentcompanion.koplugin` out of `koreader/plugins/` manually. Restart KOReader to confirm it is gone.
 
