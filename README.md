@@ -29,7 +29,7 @@ Click any photo to see it at full size.
 | Read a reply | Send a follow-up |
 | :---: | :---: |
 | [<img src="docs/images/conversation.jpg" width="400" alt="A paginated reply with headings and bullets">](docs/images/conversation.jpg) | [<img src="docs/images/message-composer.jpg" width="400" alt="An unsent message above the Kindle keyboard">](docs/images/message-composer.jpg) |
-| **Browse cached threads** | **Choose a model** |
+| **Browse threads** | **Choose a model** |
 | [<img src="docs/images/offline-thread-list.jpg" width="400" alt="Cached threads offline with unread replies marked Done">](docs/images/offline-thread-list.jpg) | [<img src="docs/images/model-picker.jpg" width="400" alt="Model picker with provider icons and starred favorites">](docs/images/model-picker.jpg) |
 | **Track token usage** | **Check provider limits** |
 | [<img src="docs/images/token-usage.jpg" width="400" alt="Daily token usage by provider over 30 days">](docs/images/token-usage.jpg) | [<img src="docs/images/provider-limits.jpg" width="400" alt="Session and weekly allowances remaining">](docs/images/provider-limits.jpg) |
