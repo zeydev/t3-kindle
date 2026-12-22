@@ -29,6 +29,9 @@ local ltn12 = require("ltn12")
 local json = require("json")
 local _ = require("gettext")
 
+-- Keep transport and deferred callbacks bound to one machine for their lifetime.
+-- Only the outer plugin registers with KOReader. Sessions share widget imports.
+local function newSession()
 local AgentCompanion = WidgetContainer:extend{
     name = "agentcompanion",
     is_doc_only = false,
@@ -1970,7 +1973,7 @@ function SidebarRow:onSwipeSelect(arg, ges)
     return false
 end
 
-function AgentCompanion:init()
+function AgentCompanion:_loadConnection(connection)
     -- Extra plugin directories need not share a parent with KOReader's
     -- writable data directory. Older builds use the standard sibling path.
     local has_storage, storage = pcall(require, "datastorage")
@@ -1983,7 +1986,11 @@ function AgentCompanion:init()
     _proxy = nil
     _proxy_bases = nil
     self._proxyCfg = nil
-    local ok, cfg = pcall(dofile, self.path .. "/config.lua")
+    local ok, cfg = true, connection
+    if not connection then
+        ok, cfg = pcall(dofile, self.path .. "/config.lua")
+        self._machines = ok and type(cfg) == "table" and cfg.machines or nil
+    end
     if not ok then
         -- Broken config.lua: say so instead of silently using defaults.
         self._configError = "Cannot read config.lua. Check its location and syntax."
@@ -2002,6 +2009,7 @@ function AgentCompanion:init()
             end
             return u
         end
+        self._skills = cfg.skills
         local proxy_url = clean_url(cfg.proxy)
         local base_url = clean_url(cfg.base_url)
         if proxy_url and not base_url then
@@ -2044,6 +2052,10 @@ function AgentCompanion:init()
         self._threadSyncGen = (self._threadSyncGen or 0) + 1
     end
     self._storagePrefix = prefix
+end
+
+function AgentCompanion:init()
+    self:_loadConnection()
     self.ui.menu:registerToMainMenu(self)
     self:onDispatcherRegisterActions()
 
@@ -2125,6 +2137,163 @@ function AgentCompanion:showProviderIcons()
     render(1)
 end
 
+function AgentCompanion:_closeMachineView()
+    if not self then return end
+    self._syncGen = (self._syncGen or 0) + 1
+    self._threadSyncGen = (self._threadSyncGen or 0) + 1
+    local function drop(widget)
+        if widget and self:_inStack(widget) then
+            UIManager:close(widget)
+        end
+    end
+    drop(self._lastThreadWidget)
+    drop(self._lastThreadWidgetClosed)
+    drop(self._sidebarWidget)
+    drop(self._usageWidget)
+    self._lastThreadWidget = nil
+    self._lastThreadWidgetClosed = nil
+    self._lastThreadWidgetClosedTid = nil
+    self._sidebarWidget = nil
+    self._usageWidget = nil
+end
+
+function AgentCompanion:_isMachineHub()
+    return type(self._machines) == "table" and #self._machines > 0 and not self._ownerAgent
+end
+
+function AgentCompanion:_validMachines()
+    local machines = self._machines
+    if type(machines) ~= "table" or #machines == 0 then return nil end
+    local names = {}
+    for _, machine in ipairs(machines) do
+        if type(machine) ~= "table" or type(machine.name) ~= "string"
+            or not machine.name:match("%S") or names[machine.name]
+            or type(machine.base_url) ~= "string"
+            or not machine.base_url:match("^http://[^/%s]+/[%w%._~%-]+/?$")
+            or machine.fallback_urls ~= nil
+            or (machine.proxy ~= nil and (type(machine.proxy) ~= "string"
+                or not machine.proxy:match("^http://127%.0%.0%.1:%d+$"))) then
+            return nil
+        end
+        names[machine.name] = true
+    end
+    return machines
+end
+
+function AgentCompanion:fetchJson(method, path, body, timeout_sec)
+    return http_json(method, path, body, timeout_sec)
+end
+
+function AgentCompanion:postActionNote(tid, body, on_ok, timeout_sec)
+    return post_note(tid, body, on_ok, timeout_sec)
+end
+
+function AgentCompanion:_machineSession(index)
+    local machines = self._machines
+    local entry = machines and machines[index]
+    if not entry then return nil end
+    self._machineSessions = self._machineSessions or {}
+    local session = self._machineSessions[index]
+    if not session or session._machineEntry ~= entry then
+        session = newSession()
+        session.path, session.ui = self.path, self.ui
+        session._machines = machines
+        session._ownerAgent = self
+        session._machineIndex = index
+        session._machineName = entry.name
+        session._machineEntry = entry
+        self._machineSessions[index] = session
+    end
+    session:_loadConnection(entry)
+    return session
+end
+
+function AgentCompanion:_fetchAllThreads()
+    local merged = { threads = {}, waiting = {}, archived = {}, _waitingByMachine = {}, seqParts = {} }
+    local errors, any_ok = {}, false
+    for index, entry in ipairs(self._machines or {}) do
+        local child = self:_machineSession(index)
+        local version, reachable, err = child:_syncFetch(8)
+        local data
+        if reachable or version then
+            data, err = child:fetchJson("GET", "/api/threads", nil, 95)
+        end
+        if data then
+            any_ok = true
+            for rank, t in ipairs(data.threads or {}) do
+                t._machineName = entry.name
+                t._machineIndex = index
+                t._machineOrder = rank
+                merged.threads[#merged.threads + 1] = t
+            end
+            local wlist = {}
+            for _, w in ipairs(data.waiting or {}) do
+                w._machineName = entry.name
+                w._machineIndex = index
+                wlist[#wlist + 1] = w
+                merged.waiting[#merged.waiting + 1] = w
+            end
+            merged._waitingByMachine[index] = wlist
+            for rank, a in ipairs(data.archived or {}) do
+                a._machineName = entry.name
+                a._machineIndex = index
+                a._machineOrder = rank
+                merged.archived[#merged.archived + 1] = a
+            end
+            local seqv = data.seq
+            if seqv == nil or seqv == "" then seqv = version end
+            merged.seqParts[#merged.seqParts + 1] = entry.name .. "=" .. tostring(seqv or "")
+        else
+            if not reachable and not version then
+                errors[#errors + 1] = entry.name .. ": " .. tostring(err or "unreachable")
+            end
+            merged.seqParts[#merged.seqParts + 1] = entry.name .. "="
+        end
+    end
+    if not any_ok then
+        return nil, table.concat(errors, "; ")
+    end
+    merged.seq = table.concat(merged.seqParts, "|")
+    return merged
+end
+
+function AgentCompanion:openMachine(from_view)
+    if self._ownerAgent then return self._ownerAgent:openMachine(from_view) end
+    local machines = self._machines
+    if machines == nil then return self:showThreads(nil, nil, true) end
+    if not from_view then
+        self._machineFilter = nil
+        return self:showThreads(nil, nil, true)
+    end
+    if not self:_validMachines() then
+        show_error(_("Check machines in config.lua. Each needs a unique name and a companion URL with its own token."))
+        return
+    end
+    local menu
+    local items = {}
+    local active = self._activeThreadSession
+    local function pick(index)
+        UIManager:close(menu)
+        if active then
+            active:_closeMachineView()
+            self._activeThreadSession = nil
+        end
+        self._machineFilter = index
+        close_note()
+        self:showThreads(nil, nil, true)
+    end
+    if #machines > 1 or self._machineFilter ~= nil then
+        items[#items + 1] = { text = _("All machines"), callback = function() pick(nil) end }
+    end
+    for index, entry in ipairs(machines) do
+        items[#items + 1] = { text = entry.name, callback = function() pick(index) end }
+    end
+    items[#items + 1] = { text = _("Cancel"), callback = function() UIManager:close(menu) end }
+    menu = Menu:new{ title = _("Choose machine"), item_table = items,
+        width = Screen:getWidth(), height = Screen:getHeight() }
+    UIManager:show(menu, "full")
+end
+
 function AgentCompanion:addToMainMenu(menu_items)
     menu_items.kindle_agent_gestures = {
         text = _("T3 Kindle - Gestures"),
@@ -2152,7 +2321,7 @@ function AgentCompanion:addToMainMenu(menu_items)
             -- Deferred so the parent menu finishes closing before we open ours
             -- (avoids the opening tap carrying through and dismissing the new screen).
             UIManager:scheduleIn(0.3, function()
-                self:showThreads(nil, nil, true)
+                self:openMachine()
             end)
         end,
     }
@@ -2161,6 +2330,7 @@ end
 -- Wake from sleep: Wi-Fi re-associates and timers fire late; invalidate
 -- the remembered base and restart a poll that may have died at its cap.
 function AgentCompanion:onResume()
+    if self._activeMachine then return self._activeMachine:onResume() end
     _good_base = nil
     self._syncIdle = 0
     self._syncOfflineNotified = false
@@ -2183,7 +2353,7 @@ end
 
 function AgentCompanion:onKindleAgentOpen()
     UIManager:scheduleIn(0.3, function()
-        self:showThreads(nil, nil, true)
+        self:openMachine()
     end)
     return true
 end
@@ -2217,7 +2387,7 @@ function AgentCompanion:onDispatcherRegisterActions()
                 kind = "dialog",
                 execute = function(ctx)
                     UIManager:scheduleIn(0.3, function()
-                        self:showThreads(nil, nil, true)
+                        self:openMachine()
                     end)
                 end,
             })
@@ -2995,6 +3165,19 @@ function AgentCompanion:runAutotest(at)
 end
 
 function AgentCompanion:_syncFetch(fresh_ok_sec)
+    if self:_isMachineHub() then
+        local parts, any_ok, errs = {}, false, {}
+        for index, entry in ipairs(self._machines) do
+            local child = self:_machineSession(index)
+            local version, reachable, err = child:_syncFetch(fresh_ok_sec)
+            if reachable or version then any_ok = true end
+            if err then errs[#errs + 1] = entry.name .. ": " .. tostring(err) end
+            parts[#parts + 1] = entry.name .. "=" .. tostring(version or "")
+        end
+        local result = table.concat(parts, "|")
+        return result, any_ok,
+            (#errs > 0 and table.concat(errs, "; ") or nil)
+    end
     -- Explicit opens pass a freshness window: a sync probe that
     -- succeeded seconds ago (sidebar poll, just-closed screen) does
     -- not need repeating before the real fetch, which will fail
@@ -3400,12 +3583,23 @@ function AgentCompanion:showSearchInput()
 end
 
 function AgentCompanion:showThreads(auto, local_render, paint_first)
+    if self._ownerAgent then
+        return self._ownerAgent:showThreads(auto, local_render, paint_first)
+    end
+    local is_hub = self:_isMachineHub()
     -- A deferred paint-first refresh can race a tap on Search. The regular
     -- poll is already scheduled and will resume when the modal closes.
     if auto and self._sidebarWidget then
         local top = self:_topWidget()
         if top and top ~= self._sidebarWidget then return end
     end
+    if is_hub and not self:_validMachines() then
+        if not auto then
+            show_error(_("Check machines in config.lua. Each needs a unique name and a companion URL with its own token."))
+        end
+        return
+    end
+    if is_hub then self._activeThreadSession = nil end
     close_note()
     -- R19 QA: surface a broken config.lua instead of a generic
     -- "no address tried" connection error. Set in init(); the
@@ -3434,7 +3628,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         pfirst_cached = true
         self._syncIdle = 0
     end
-    if not auto and not local_render and not self._sidebarData then
+    if not is_hub and not auto and not local_render and not self._sidebarData then
         local payload, at_old, seq_old = sidebar_disk_load(self)
         if payload then
             self._sidebarData = payload
@@ -3481,6 +3675,28 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         -- Pure local re-render (chevron / page / search-clear taps): reuse
         -- the last fetched list; no network round-trip, no loading flash.
         data = self._sidebarData
+    elseif is_hub then
+        local loading
+        if not auto and not self._sidebarData then
+            loading = InfoMessage:new{ text = _("Loading threads...") }
+            UIManager:show(loading)
+            UIManager:forceRePaint()
+        end
+        data, err = self:_fetchAllThreads()
+        if loading then UIManager:close(loading) end
+        if not data then
+            if auto then
+                self:_scheduleSidebarPoll(sync_gen)
+            else
+                show_error(_("T3 Kindle: connection failed\n")
+                    .. tostring(err or "No machine reachable."))
+            end
+            return
+        end
+        self._sidebarData = data
+        self._sidebarLastFetchAt = os.time()
+        self._syncVersion = data.seq
+        self._syncLabel = _("Synced ") .. os.date("%H:%M:%S")
     else
     local loading
     -- No loading paint when a cached list exists: the fetch replaces
@@ -3565,6 +3781,15 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
     if data.archived ~= nil and type(data.archived) ~= "table" then
         data.archived = {}
     end
+    if is_hub and self._machineFilter then
+        local only = {}
+        for _, t in ipairs(thread_list) do
+            if t._machineIndex == self._machineFilter then
+                only[#only + 1] = t
+            end
+        end
+        thread_list = only
+    end
     if searching then
         -- Server search covers message content too; fall back to the
         -- client-side title/project/model filter if it is unavailable.
@@ -3573,13 +3798,15 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         -- A new submit or sidebar fetch always rechecks message content.
         local previous = local_render and self._searchResults
         local sd
-        if previous and previous.query == query and previous.data == data then
-            sd = previous.response
-        else
-            sd = http_json("GET", "/api/search?q=" .. form_encode(query), nil, 3)
-            self._searchResults = { query = query, data = data, response = sd }
+        if not is_hub then
+            if previous and previous.query == query and previous.data == data then
+                sd = previous.response
+            else
+                sd = http_json("GET", "/api/search?q=" .. form_encode(query), nil, 3)
+                self._searchResults = { query = query, data = data, response = sd }
+            end
         end
-        local complete = sd and type(sd.threadIds) == "table" and sd.contentOk ~= false
+        local complete = is_hub or (sd and type(sd.threadIds) == "table" and sd.contentOk ~= false)
         if complete then
             self._searchDegradedFor = nil
         elseif self._searchDegradedFor ~= query then
@@ -3607,6 +3834,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
                     tostring(t.title or ""), tostring(t.projectName or ""),
                     tostring(t.model or ""), tostring(t.providerLabel or ""),
                     tostring(t.providerInstanceId or ""),
+                    tostring(t._machineName or ""),
                 }, " "):lower()
                 hit = hay:find(qlower, 1, true) ~= nil
             end
@@ -3626,6 +3854,17 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
     for bi, t in ipairs(thread_list) do
         local bucket = buckets[t.section or "active"] or active
         bucket[#bucket + 1] = t
+    end
+    if is_hub then
+        for _, list in pairs(buckets) do
+            if list ~= snoozed then
+                table.sort(list, function(a, b)
+                    local ao, bo = tonumber(a._machineOrder or 0), tonumber(b._machineOrder or 0)
+                    if ao ~= bo then return ao < bo end
+                    return (tonumber(a._machineIndex or 0) or 0) < (tonumber(b._machineIndex or 0) or 0)
+                end)
+            end
+        end
     end
     -- T3 sorts the snoozed shelf by wake time (soonest first).
     table.sort(snoozed, function(a9, b9)
@@ -3669,9 +3908,19 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
 
     -- Global waiting inbox: pending approvals/questions across all threads
     -- lead the list so a blocked agent is never invisible from the sidebar.
-    local waiting_list = data.waiting or {}
-    if #waiting_list > 0 then
-        entries[#entries + 1] = { kind = "waiting", pendings = waiting_list }
+    if is_hub and data._waitingByMachine then
+        for wi_m = 1, #self._machines do
+            local wlist = data._waitingByMachine[wi_m]
+            if wlist and #wlist > 0 and (not self._machineFilter or self._machineFilter == wi_m) then
+                entries[#entries + 1] = { kind = "waiting", pendings = wlist,
+                    machineIndex = wi_m, machineName = self._machines[wi_m].name }
+            end
+        end
+    else
+        local waiting_list = data.waiting or {}
+        if #waiting_list > 0 then
+            entries[#entries + 1] = { kind = "waiting", pendings = waiting_list }
+        end
     end
 
     -- Pinned threads lead the list with no header (T3 shows the Pinned
@@ -3712,7 +3961,16 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
     -- threads). Collapsed by default like SETTLED; hold a row to Unarchive.
     if not searching then
         for ai5, at5 in ipairs(data.archived or {}) do
-            archived_b[#archived_b + 1] = at5
+            if not (is_hub and self._machineFilter and at5._machineIndex ~= self._machineFilter) then
+                archived_b[#archived_b + 1] = at5
+            end
+        end
+        if is_hub then
+            table.sort(archived_b, function(a, b)
+                local ao, bo = tonumber(a._machineOrder or 0), tonumber(b._machineOrder or 0)
+                if ao ~= bo then return ao < bo end
+                return (tonumber(a._machineIndex or 0) or 0) < (tonumber(b._machineIndex or 0) or 0)
+            end)
         end
         if not self._archivedCollapsedInit then
             self._archivedCollapsed = true
@@ -3861,6 +4119,8 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
                 -- them so PC-side changes repaint instead of freezing.
                 tostring(e.t.modelLabel or e.t.model or ""),
                 tostring(e.t.providerLabel or ""),
+                tostring(e.t._machineName or ""),
+                tostring(e.t._machineIndex or ""),
                 tostring(e.t.settled or ""), tostring(e.t.pinned or ""),
                 table.concat(pi_parts, ","),
             }, "|")
@@ -3935,7 +4195,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         return math.max(px, math.ceil(px * scale / 206))
     end
     local bounded_rows = compact_layout() or scale > 206
-    local BLOCK_H, SLIM_H, SECT_H, MORE_H, SWIPE_H = grow(140), grow(76), grow(52), grow(56), grow(54)
+    local BLOCK_H, SLIM_H, SECT_H, MORE_H, SWIPE_H = grow(188), grow(76), grow(52), grow(56), grow(54)
 
     -- R11 readability: glyph-measured truncation for one-line titles.
     -- Char-count caps (floor(w/18)) leave visible space unused on
@@ -4127,13 +4387,40 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         return age
     end
 
+    local function bind_machine(t)
+        if t and t._machineIndex and self._machineSessions then
+            local ms = self._machineSessions[t._machineIndex]
+            if ms and self._machines and self._machines[t._machineIndex] then
+                ms:_loadConnection(self._machines[t._machineIndex])
+                return ms
+            end
+        end
+        return self
+    end
+    local function open_thread_row(t, close_list)
+        self._swipedTid = nil
+        local ms = bind_machine(t)
+        if self._lastThreadWidgetClosed and self:_inStack(self._lastThreadWidgetClosed) then
+            UIManager:close(self._lastThreadWidgetClosed)
+        end
+        self._lastThreadWidgetClosed = nil
+        self._lastThreadWidgetClosedTid = nil
+        self._activeThreadSession = (ms ~= self) and ms or nil
+        if close_list then closeSidebar(true) end
+        ms:showThread(t.threadId)
+    end
+    local function hold_thread_row(t)
+        local ms = bind_machine(t)
+        ms:showThreadActions(t, function() self:showThreads() end)
+    end
     -- Swipe-left row actions (phone-style): dragging a row left reveals
     -- a compact action strip (Settle / Snooze / Archive); dragging
     -- right, or tapping the row, hides it again without acting.
     local function swipe_post(t, body)
         -- R20 cleanup: delegates to post_note; landing clears the
         -- swipe reveal and repaints the list (was an inline clone).
-        post_note(t.threadId or "", body, function()
+        local ms = bind_machine(t)
+        ms:postActionNote(t.threadId or "", body, function()
             self._swipedTid = nil
             closeSidebar(true)
             self:showThreads()
@@ -4185,9 +4472,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
             buttons = {
                 sbtn(_("Unarchive"), function() swipe_post(t, "action=unarchive") end),
                 sbtn(_("Open"), function()
-                    self._swipedTid = nil
-                    closeSidebar(true)
-                    self:showThread(t.threadId)
+                    open_thread_row(t, true)
                 end),
                 sbtn(_("Close"), function()
                     self._swipedTid = nil
@@ -4261,19 +4546,25 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
                 text,
             }
         end
-        local function row_title(w)
+        local machine_name = t._machineName
+        local function row_title(w, text_override)
+            local title_text = text_override or t.title or tid or "?"
             if bounded_rows then
-                return fixed_line(t.title or tid or "?", 18, w, highlight)
+                return fixed_line(title_text, 18, w, highlight)
             end
-            return label_box(trunc_w(t.title or tid or "?", w, highlight and 20 or 18), 18, w, highlight)
+            return label_box(trunc_w(title_text, w, highlight and 20 or 18), 18, w, highlight)
         end
         -- T3 uses a slim single-line variant for snoozed/settled rows:
         -- title + right status + provider icons, no project line.
         if t.section == "snoozed" or t.section == "settled" or t.section == "archived" then
             local status_w = math.min(grow(250), math.floor(content_w * 0.3))
             local slim_w = content_w - 16 - 6 - status_w - icons_w
+            local slim_title = t.title or tid or "?"
+            if machine_name and machine_name ~= "" then
+                slim_title = machine_name .. " · " .. slim_title
+            end
             local slim_children = {
-                row_title(slim_w),
+                row_title(slim_w, slim_title),
                 status_widget(status_w),
             }
             if #icon_widgets > 0 then
@@ -4314,10 +4605,10 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
                     -- already pauses while top ~= sidebar. If the
                     -- thread fetch fails, the user lands back on the
                     -- list anyway (sidebar still on top).
-                    self:showThread(tid)
+                    open_thread_row(t, false)
                 end,
                 onHold = function()
-                    self:showThreadActions(t)
+                    hold_thread_row(t)
                 end,
                 onSwipe = row_on_swipe(t),
                 slim_child,
@@ -4345,10 +4636,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
             proj_name = trunc_cp(proj_name, 52) .. " · " .. num(t.runningChildCount) .. " sub running"
         end
         local right_w = math.min(grow(310), math.floor(content_w * 0.32))
-        local title_w = content_w - 16 - icons_w
-        if icons_w > 0 then
-            title_w = title_w - 6
-        end
+        local title_w = content_w - 16
         local project_w = content_w - 76 - right_w
         local project
         if bounded_rows then
@@ -4357,12 +4645,52 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         else
             project = tb(trunc_w(proj_name, project_w, 15), 15, project_w)
         end
-        local row_children = { row_title(title_w) }
-        if #icon_widgets > 0 then
-            row_children[#row_children + 1] = HorizontalSpan:new{ width = 6 }
+        -- T3 default row layout: project line on top, title in the middle,
+        -- environment (machine) label at bottom left with provider icons at
+        -- bottom right.  T3 shows the environment even with one machine; we
+        -- show it whenever the thread is tagged with a machine name.
+        local bottom_children = {}
+        local has_machine = machine_name ~= nil and machine_name ~= ""
+        local label_w = content_w - 16 - icons_w - ((has_machine and icons_w > 0) and 8 or 0)
+        if label_w < 24 then label_w = math.max(24, content_w - 16 - icons_w) end
+        if has_machine or icons_w > 0 then
+            if has_machine then
+                local icon_path = self.path .. "/icons/ui-machine.png"
+                local icon_size = 26
+                local text_w = label_w
+                local parts = {}
+                if icon_exists(icon_path) and label_w > icon_size + 40 then
+                    parts[#parts + 1] = ImageWidget:new{ file = icon_path, width = icon_size, height = icon_size }
+                    parts[#parts + 1] = HorizontalSpan:new{ width = 8 }
+                    text_w = label_w - icon_size - 8
+                end
+                parts[#parts + 1] = fixed_line(machine_name, 15, text_w)
+                bottom_children[#bottom_children + 1] = HorizontalGroup:new(parts)
+            else
+                bottom_children[#bottom_children + 1] = HorizontalSpan:new{ width = math.max(0, label_w) }
+            end
+            if icons_w > 0 then
+                if has_machine then
+                    bottom_children[#bottom_children + 1] = HorizontalSpan:new{ width = 8 }
+                end
+                for _, iw in ipairs(icon_widgets) do
+                    bottom_children[#bottom_children + 1] = iw
+                end
+            end
         end
-        for _, iw in ipairs(icon_widgets) do
-            row_children[#row_children + 1] = iw
+        local block_children = {
+            HorizontalGroup:new{
+                icon_box,
+                HorizontalSpan:new{ width = 10 },
+                project,
+                status_widget(right_w),
+            },
+            VerticalSpan:new{ width = 5 },
+            row_title(title_w),
+        }
+        if #bottom_children > 0 then
+            block_children[#block_children + 1] = VerticalSpan:new{ width = 4 }
+            block_children[#block_children + 1] = HorizontalGroup:new(bottom_children)
         end
         local content = FrameContainer:new{
             background = Blitbuffer.COLOR_WHITE,
@@ -4370,16 +4698,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
             padding = 8,
             margin = 0,
             radius = 0,
-            VerticalGroup:new{
-                HorizontalGroup:new{
-                    icon_box,
-                    HorizontalSpan:new{ width = 10 },
-                    project,
-                    status_widget(right_w),
-                },
-                VerticalSpan:new{ width = 6 },
-                HorizontalGroup:new(row_children),
-            },
+            VerticalGroup:new(block_children),
         }
         local revealed = self._swipedTid == tid
         local row_child = content
@@ -4398,10 +4717,10 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
                 end
                 -- R9: keep sidebar in stack under the thread (see
                 -- slim row note). Back reuses it in place.
-                self:showThread(tid)
+                open_thread_row(t, false)
             end,
             onHold = function()
-                self:showThreadActions(t)
+                hold_thread_row(t)
             end,
             onSwipe = row_on_swipe(t),
             row_child,
@@ -4460,6 +4779,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
     -- Global waiting inbox row: tap opens the cross-thread approvals flow.
     local function waitingRow(e)
         local label = _("Waiting") .. " (" .. #e.pendings .. ") - " .. _("tap to answer")
+        if e.machineName then label = label .. " · " .. e.machineName end
         local content = FrameContainer:new{
             background = Blitbuffer.COLOR_WHITE,
             bordersize = 2,
@@ -4471,9 +4791,15 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         return SidebarRow:new{
             dimen = Geom:new{ x = 0, y = 0, w = content_w, h = MORE_H },
             onTap = function()
+                local ws = self
+                if e.machineIndex and self._machineSessions and self._machineSessions[e.machineIndex]
+                    and self._machines and self._machines[e.machineIndex] then
+                    ws = self._machineSessions[e.machineIndex]
+                    ws:_loadConnection(self._machines[e.machineIndex])
+                end
                 closeSidebar(true)
                 local pendings_copy = e.pendings
-                self:showApprovals("", pendings_copy, function()
+                ws:showApprovals("", pendings_copy, function()
                     self:showThreads()
                 end)
             end,
@@ -4645,6 +4971,16 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         -- Same 22pt-line footprint as the old tb() title so header_h
         -- (128) still prices it exactly; text fallback if the icon
         -- file ever goes missing.
+        local header_label = self._machineName
+        if not header_label and is_hub then
+            if self._machineFilter and self._machines and self._machines[self._machineFilter] then
+                header_label = self._machines[self._machineFilter].name
+            elseif self._machines and #self._machines == 1 then
+                header_label = self._machines[1].name
+            elseif self._machines and #self._machines > 1 then
+                header_label = _("All machines")
+            end
+        end
         local logo_path = self.path .. "/icons/t3logo.png"
         local title_widget
         local sync_w = math.min(grow(340), math.floor(content_w * 0.4))
@@ -4652,10 +4988,12 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
             title_widget = HorizontalGroup:new{
                 ImageWidget:new{ file = logo_path, width = 71, height = 44 },
                 HorizontalSpan:new{ width = 8 },
-                tb(_("Kindle"), 22, content_w - sync_w - 80),
+                header_label and fixed_line(header_label, 22, content_w - sync_w - 80)
+                    or tb(_("Kindle"), 22, content_w - sync_w - 80),
             }
         else
-            title_widget = tb(_("T3 Kindle"), 22, content_w - sync_w)
+            title_widget = header_label and fixed_line(header_label, 22, content_w - sync_w)
+                or tb(_("T3 Kindle"), 22, content_w - sync_w)
         end
         widgets[#widgets + 1] = HorizontalGroup:new{
             title_widget,
@@ -4737,8 +5075,27 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
                 self:newThreadFlow()
             end),
             footerButton("usage", _("Usage"), function()
-                closeSidebar(true)
-                self:showUsage()
+                if is_hub and self._machines and #self._machines > 1 then
+                    local umenu
+                    local uitems = {}
+                    for index, entry in ipairs(self._machines) do
+                        uitems[#uitems + 1] = { text = entry.name, callback = function()
+                            UIManager:close(umenu, "full")
+                            closeSidebar(true)
+                            local ms = self:_machineSession(index)
+                            ms:showUsage()
+                        end }
+                    end
+                    uitems[#uitems + 1] = { text = _("Cancel"), callback = function()
+                        UIManager:close(umenu)
+                    end }
+                    umenu = Menu:new{ title = _("Usage on machine"), item_table = uitems,
+                        width = screen_w, height = screen_h }
+                    UIManager:show(umenu, "full")
+                else
+                    closeSidebar(true)
+                    self:showUsage()
+                end
             end),
             footerButton("refresh", _("Refresh"), function()
                 self._sidebarPage = 1
@@ -4770,6 +5127,11 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
                 end
             end),
             footerButton("close", _("Close"), function()
+                -- Back keeps the last conversation behind the list for fast reuse.
+                -- Closing the list must also dismiss that conversation.
+                local buried = self._lastThreadWidgetClosed
+                self._lastThreadWidgetClosed, self._lastThreadWidgetClosedTid = nil, nil
+                if buried and self:_inStack(buried) then UIManager:close(buried) end
                 closeSidebar()
             end),
         }
@@ -7400,6 +7762,16 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
             end
         end)
         local row1 = {}
+        if self._machines and not th.running then
+            row1[#row1 + 1] = {
+                text = self._machineName or _("Machine"), kind_tag = "machine",
+                callback = function()
+                    self:openMachine(true)
+                end,
+            }
+        elseif self._machines and th.running then
+            row1[#row1 + 1] = { text = _("Machine (stop first)"), kind_tag = "machine" }
+        end
         if #children > 0 then
             row1[#row1 + 1] = {
                 text = _("Subagents"),
@@ -7530,14 +7902,15 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
                     -- its tid so opening a DIFFERENT thread closes
                     -- the buried one — otherwise every A->Back->B
                     -- cycle leaked a full screen tree forever.
-                    self._lastThreadWidgetClosed = self._lastThreadWidget
-                    self._lastThreadWidgetClosedTid = self._threadFpTid or tid
+                    local holder = self._ownerAgent or self
+                    holder._lastThreadWidgetClosed = self._lastThreadWidget
+                    holder._lastThreadWidgetClosedTid = self._threadFpTid or tid
                     self._lastThreadWidget = nil
                     self:showThreads(nil, nil, true)
                     UIManager:scheduleIn(0.4, function()
-                        if self._sidebarWidget and self:_inStack(self._sidebarWidget)
-                            and self:_topWidget() == self._sidebarWidget then
-                            self:showThreads(true)
+                        if holder._sidebarWidget and holder:_inStack(holder._sidebarWidget)
+                            and holder:_topWidget() == holder._sidebarWidget then
+                            holder:showThreads(true)
                         end
                     end)
                 end,
@@ -8503,6 +8876,60 @@ function AgentCompanion:composeGeneric(title, sendFn, afterFn, draftKey, onCance
         end
         if msg then show_note(msg) end
     end
+    local function insertSkill()
+        local configured = self._skills
+        local names = type(configured) == "table" and configured or {
+            { name = "review", prefix = "/" },
+            { name = "unslop", prefix = "/" },
+            { name = "security-best-practices", prefix = "/" },
+            { name = "commit", prefix = "/" },
+            { name = "query", prefix = "/" },
+        }
+        -- T3 Code's desktop cache is the source of truth. Keep the configured
+        -- list as an offline fallback and never send paths or credentials to Kindle.
+        if not self._command_catalog then
+            local catalog = http_json("GET", "/api/commands", nil, 8)
+            if type(catalog) == "table" and type(catalog.items) == "table" then
+                self._command_catalog = catalog.items
+            end
+        end
+        if type(self._command_catalog) == "table" and #self._command_catalog > 0 then
+            names = self._command_catalog
+        end
+        local function show_menu(filter)
+            filter = (filter or ""):lower()
+            local items, menu = {}, nil
+            items[#items + 1] = { text = _("Search skills and commands"), callback = function()
+                UIManager:close(menu)
+                local search
+                search = MultiInputDialog:new{ title = _("Search skills and commands"), fields = {{ text = filter, hint = _("Search") }}, buttons = {{
+                    { text = _("Cancel"), callback = function() UIManager:close(search) end },
+                    { text = _("Search"), callback = function()
+                        local q = search.input_fields and search.input_fields[1] and search.input_fields[1]:getText() or ""
+                        UIManager:close(search); show_menu(q)
+                    end },
+                }} }
+                UIManager:show(search, "full")
+            end }
+            for _, skill in ipairs(names) do
+                if type(skill) == "table" and type(skill.name) == "string" then
+                    local label = ((skill.prefix == "$" and "$" or "/") .. skill.name)
+                    local hay = (label .. " " .. (skill.description or "")):lower()
+                    if filter == "" or hay:find(filter, 1, true) then
+                        local value = label .. " "
+                        items[#items + 1] = { text = value, callback = function()
+                            UIManager:close(menu)
+                            if dialog.input_fields and dialog.input_fields[1] then dialog.input_fields[1]:setText(value) end
+                        end }
+                    end
+                end
+            end
+            items[#items + 1] = { text = _("Cancel"), callback = function() UIManager:close(menu) end }
+            menu = Menu:new{ title = _("Skills and commands"), item_table = items, width = Screen:getWidth(), height = Screen:getHeight() }
+            UIManager:show(menu, "full")
+        end
+        show_menu("")
+    end
     dialog = MultiInputDialog:new{
         title = saved_draft and (title .. " [draft]") or title,
         fields = {
@@ -8522,6 +8949,12 @@ function AgentCompanion:composeGeneric(title, sendFn, afterFn, draftKey, onCance
                 {
                     text = _("Send"),
                     callback = do_send,
+                },
+            },
+            {
+                {
+                    text = _("/ Skills and commands"),
+                    callback = insertSkill,
                 },
             },
         },
@@ -9360,6 +9793,34 @@ function AgentCompanion:confirmForceStop(tid, after_fn)
 end
 
 function AgentCompanion:newThreadFlow()
+    if self._ownerAgent and not self._machineChoiceForNew then
+        return self._ownerAgent:newThreadFlow()
+    end
+    if self._machines and not self._machineChoiceForNew then
+        local items, menu = {}, nil
+        for _, machine in ipairs(self._machines) do
+            local entry = machine
+            items[#items + 1] = { text = entry.name, callback = function()
+                UIManager:close(menu)
+                local old = self._activeMachine
+                if old then old:_closeMachineView() end
+                local session = newSession()
+                session.path, session.ui, session._machines = self.path, self.ui, self._machines
+                session._ownerAgent = self
+                session._machineName = entry.name
+                session:_loadConnection(entry)
+                self._activeMachine = session
+                session._machineChoiceForNew = true
+                session:newThreadFlow()
+            end }
+        end
+        items[#items + 1] = { text = _("Cancel"), callback = function() UIManager:close(menu) end }
+        menu = Menu:new{ title = _("New thread on machine"), item_table = items,
+            width = Screen:getWidth(), height = Screen:getHeight() }
+        UIManager:show(menu, "full")
+        return
+    end
+    self._machineChoiceForNew = nil
     local loading = InfoMessage:new{ text = _("Loading projects...") }
     UIManager:show(loading)
     local data, err = http_json("GET", "/api/projects")
@@ -9518,6 +9979,49 @@ function AgentCompanion:newThreadFlow()
                             show_note(msg)
                         end
                     end
+                    local function insert_new_skill()
+                        local menu, items = nil, {}
+                        local catalog = self._command_catalog
+                        if not catalog then
+                            local remote = http_json("GET", "/api/commands", nil, 8)
+                            if type(remote) == "table" and type(remote.items) == "table" then catalog = remote.items; self._command_catalog = catalog end
+                        end
+                        catalog = (type(catalog) == "table" and #catalog > 0) and catalog or {
+                            {name="review", prefix="/"}, {name="unslop", prefix="/"},
+                            {name="security-best-practices", prefix="/"}, {name="commit", prefix="/"}, {name="query", prefix="/"}
+                        }
+                        items[#items + 1] = { text = _("Search skills and commands"), callback = function()
+                            UIManager:close(menu)
+                            local search
+                            search = MultiInputDialog:new{ title = _("Search skills and commands"), fields = {{ text = "", hint = _("Search") }}, buttons = {{
+                                { text = _("Cancel"), callback = function() UIManager:close(search) end },
+                                { text = _("Search"), callback = function()
+                                    local q = (search.input_fields and search.input_fields[1] and search.input_fields[1]:getText() or ""):lower()
+                                    UIManager:close(search)
+                                    local filtered = {}
+                                    for _, entry in ipairs(catalog) do
+                                        local label = ((entry.prefix == "$" and "$" or "/") .. entry.name)
+                                        if q == "" or (label .. " " .. (entry.description or "")):lower():find(q, 1, true) then filtered[#filtered + 1] = entry end
+                                    end
+                                    local sm, si = nil, {}
+                                    for _, entry in ipairs(filtered) do local value = ((entry.prefix == "$" and "$" or "/") .. entry.name) .. " "; si[#si + 1] = { text = value, callback = function() UIManager:close(sm); dialog.input_fields[1]:setText(value) end } end
+                                    si[#si + 1] = { text = _("Cancel"), callback = function() UIManager:close(sm) end }
+                                    sm = Menu:new{ title = _("Skills and commands"), item_table = si, width = Screen:getWidth(), height = Screen:getHeight() }; UIManager:show(sm, "full")
+                                end },
+                            }} }; UIManager:show(search, "full")
+                        end }
+                        for _, skill in ipairs(catalog) do
+                            local value = ((skill.prefix == "$" and "$" or "/") .. skill.name) .. " "
+                            items[#items + 1] = { text = value, callback = function()
+                                UIManager:close(menu)
+                                if dialog.input_fields and dialog.input_fields[1] then dialog.input_fields[1]:setText(value) end
+                            end }
+                        end
+                        items[#items + 1] = { text = _("Cancel"), callback = function() UIManager:close(menu) end }
+                        menu = Menu:new{ title = _("Skills and commands"), item_table = items,
+                            width = Screen:getWidth(), height = Screen:getHeight() }
+                        UIManager:show(menu, "full")
+                    end
                     dialog = MultiInputDialog:new{
                         title = saved_new and (_("New thread message") .. " [draft]")
                             or _("New thread message"),
@@ -9539,6 +10043,9 @@ function AgentCompanion:newThreadFlow()
                                     text = _("Next: model"),
                                     callback = do_next,
                                 },
+                            },
+                            {
+                                { text = _("/ Skills and commands"), callback = insert_new_skill },
                             },
                         },
                         enter_callback = do_next,
@@ -9571,3 +10078,6 @@ function AgentCompanion:newThreadFlow()
 end
 
 return AgentCompanion
+end
+
+return newSession()

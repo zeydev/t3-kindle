@@ -3449,6 +3449,8 @@ class H(BaseHTTPRequestHandler):
                 return self.api_favorites()
             if rest and rest[0] == "api" and len(rest) == 2 and rest[1] == "models":
                 return self.api_models(q)
+            if rest and rest[0] == "api" and len(rest) == 2 and rest[1] == "commands":
+                return self.api_commands()
             if rest and rest[0] == "api" and len(rest) == 2 and rest[1] == "usage":
                 return self.api_usage(q)
             if rest and rest[0] == "api" and len(rest) == 2 and rest[1] == "sync":
@@ -4108,6 +4110,44 @@ class H(BaseHTTPRequestHandler):
             "favorites": bits["favorites"],
             "providerInstances": sorted(bits["providerInstances"].values(), key=lambda i: i.get("id") or ""),
             "preferences": bits["preferences"]})
+
+    def api_commands(self):
+        """Return the same safe command/skill catalog T3 exposes locally.
+
+        Cache files are read-only and only name/description/prefix are sent.
+        Absolute skill paths, auth and provider setup are deliberately omitted.
+        """
+        items = []
+        cache_dir = os.path.join(T3_HOME, "caches")
+        try:
+            for name in sorted(os.listdir(cache_dir)):
+                if not name.endswith(".json"):
+                    continue
+                provider = name[:-5]
+                try:
+                    with open(os.path.join(cache_dir, name), encoding="utf-8") as f:
+                        data = json.load(f)
+                except (OSError, ValueError, TypeError):
+                    continue
+                for entry in (data.get("slashCommands") or []):
+                    if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                        items.append({"name": entry["name"][:96], "prefix": "/",
+                                      "description": str(entry.get("description") or "")[:240],
+                                      "provider": provider})
+                for entry in (data.get("skills") or []):
+                    if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry.get("enabled", True):
+                        items.append({"name": entry["name"][:96], "prefix": "/",
+                                      "description": str(entry.get("description") or "")[:240],
+                                      "provider": provider})
+        except OSError:
+            pass
+        # Stable de-duplication keeps the Kindle list compact when providers share skills.
+        seen, out = set(), []
+        for item in items:
+            key = (item["prefix"], item["name"])
+            if key not in seen:
+                seen.add(key); out.append(item)
+        return self.send_json({"ok": True, "items": out, "source": "t3-cache"})
 
     def api_models(self, q=None):
         if (q or {}).get("fresh") == ["1"]:

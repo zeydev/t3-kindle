@@ -217,5 +217,42 @@ with tempfile.TemporaryDirectory() as tmp:
             assert post(endpoint, fields, extra=5)[0] == 400
             assert post(endpoint, fields, extra=1048576)[0] == 413
         assert spawn.call_count == 2 and len(dispatched) == 1
+
+    # /api/commands exposes a deduplicated, bounded catalog and no private paths.
+    code, catalog = h.api_commands()
+    assert code == 200 and catalog == {"ok": True, "items": [], "source": "t3-cache"}
+    cache_dir = home / "caches"
+    cache_dir.mkdir()
+    (cache_dir / "alpha.json").write_text(json.dumps({
+        "slashCommands": [
+            None, {"name": 5},
+            {"name": "review", "description": "Review changes", "path": "/private/alpha"},
+            {"name": "x" * 120, "description": "d" * 300},
+        ],
+        "skills": [
+            {"name": "review", "description": "duplicate skill"},
+            {"name": "lint", "description": "Lint code", "enabled": True, "sourcePath": "/private/skill"},
+            {"name": "default-on", "description": "Enabled by default"},
+            {"name": "disabled", "description": "Off", "enabled": False},
+        ],
+    }), encoding="utf-8")
+    (cache_dir / "beta.json").write_text(json.dumps({
+        "slashCommands": [{"name": "review", "description": "later duplicate"}, {"name": "deploy"}],
+        "skills": [{"name": "lint", "description": "later lint"}],
+    }), encoding="utf-8")
+    (cache_dir / "broken.json").write_text("{", encoding="utf-8")
+    (cache_dir / "notes.txt").write_text("ignored", encoding="utf-8")
+    code, catalog = h.api_commands()
+    assert code == 200 and catalog["ok"] is True and catalog["source"] == "t3-cache"
+    assert [(i["prefix"], i["name"], i["provider"], i["description"]) for i in catalog["items"]] == [
+        ("/", "review", "alpha", "Review changes"),
+        ("/", "x" * 96, "alpha", "d" * 240),
+        ("/", "lint", "alpha", "Lint code"),
+        ("/", "default-on", "alpha", "Enabled by default"),
+        ("/", "deploy", "beta", ""),
+    ]
+    assert all(set(i) == {"name", "prefix", "description", "provider"} for i in catalog["items"])
+    assert "/private" not in json.dumps(catalog)
+    print("PASS /api/commands catalog: missing cache, dedupe, bounds, disabled skills and private fields")
     print("PASS V2 and legacy search, degraded mode, queue ordering and raw edits, idle sync, "
           "force stop, long UTF-8 stdin, incomplete/oversized requests and profile routing")

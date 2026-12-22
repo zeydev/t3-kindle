@@ -129,6 +129,7 @@ http_stub.request = function(req)
     if req.source then
         body = req.source()
     end
+    _G.__last_http_url = req.url
     records.http_requests[#records.http_requests + 1] = {
         auth = req.headers.Authorization, redirect = req.redirect, url = req.url, method = req.method, body = body, proxy = req.proxy,
     }
@@ -160,6 +161,13 @@ local ltn12_stub = {
 
 local json_stub = {
     decode = function(s)
+        if _G.__fixture_fn then
+            local fixture = _G.__fixture_fn(_G.__last_http_url or "")
+            if fixture == nil then
+                return nil, "fixture decode error"
+            end
+            return fixture
+        end
         if _G.__fixture == nil then
             return nil, "fixture decode error"
         end
@@ -2602,6 +2610,190 @@ local function screen_matrix()
     Agent:showUsage()
     check("Narrow usage limits fit", fits(Agent._usageWidget))
 end
+-- Two fake companions. The HTTP stub records requests without touching T3.
+local function machine_tests()
+    local original = Agent
+    local Agent = dofile(_G.__PLUGIN_PATH)
+    Agent.path, Agent.ui = original.path, original.ui
+    local cfg = Agent.path .. "/config.lua"
+    local old = assert(io.open(cfg, "r"))
+    local saved = old:read("*a")
+    old:close()
+    local f = assert(io.open(cfg, "w"))
+    f:write([[return { machines = {
+        { name = "Desk", base_url = "http://192.168.1.2:8765/desk-key" },
+        { name = "Mac", base_url = "http://100.64.0.7:8765/mac-key", proxy = "http://127.0.0.1:1056" }
+    } }]])
+    f:close()
+    Agent:init()
+
+    local function fixture_all(url)
+        local is_mac = url:find("100.64.0.7", 1, true) ~= nil
+        local version = is_mac and "mac-v1" or "desk-v1"
+        if url:find("/api/sync", 1, true) then
+            return { version = version }
+        end
+        if url:find("/api/threads", 1, true) then
+            if is_mac then
+                return { seq = version, threads = {
+                    { threadId = "thread-mac-1", title = "Mac work", projectName = "MacProj",
+                      projectInitials = "MP", section = "active", status = "completed",
+                      ageLabel = "now", providerIcons = { "codex" } },
+                } }
+            end
+            return { seq = version, threads = {
+                { threadId = "thread-desk-1", title = "Desk work", projectName = "DeskProj",
+                  projectInitials = "DP", section = "active", status = "completed",
+                  ageLabel = "now", providerIcons = { "codex" } },
+            } }
+        end
+        if url:find("/api/t/", 1, true) then
+            return { thread = { title = is_mac and "Mac work" or "Desk work",
+                status = "completed", model = "m1" },
+                messages = { { role = "user", text = "hi" }, { role = "assistant", text = "hello" } },
+                page = 1, pages = 1 }
+        end
+        return { threads = {} }
+    end
+    _G.__debug_fixture = true
+    _G.__fixture_fn = fixture_all
+    _G.__http_ok = true
+    -- The stub fires scheduled callbacks inline; keep the 0.3s open
+    -- dispatch but don't let the background sync poll recurse forever.
+    local saved_schedule = UIManagerStub.scheduleIn
+    UIManagerStub.scheduleIn = function(_, delay, fn)
+        if delay and delay <= 0.3 then fn() end
+    end
+
+    local function has_text(w, substr, depth, seen)
+        if type(w) ~= "table" or depth > 14 then return false end
+        seen = seen or {}
+        if seen[w] then return false end
+        seen[w] = true
+        if type(w.text) == "string" and w.text:find(substr, 1, true) then return true end
+        for _, v in pairs(w) do
+            if type(v) == "table" and has_text(v, substr, depth + 1, seen) then return true end
+        end
+        return false
+    end
+    local function find_callback(root, label, depth, seen)
+        depth = depth or 0
+        if type(root) ~= "table" or depth > 16 then return nil end
+        seen = seen or {}
+        if seen[root] then return nil end
+        seen[root] = true
+        if root.text == label and type(root.callback) == "function" then return root.callback end
+        for _, v in pairs(root) do
+            if type(v) == "table" then
+                local found = find_callback(v, label, depth + 1, seen)
+                if found then return found end
+            end
+        end
+        return nil
+    end
+
+    local before = #records.http_requests
+    local classes_before = #records.classes
+    Agent:onKindleAgentOpen()
+    local top = UIManagerStub:getTopWidget()
+    local req_urls = {}
+    for i = before + 1, #records.http_requests do req_urls[#req_urls + 1] = tostring(records.http_requests[i].url) end
+    check("Multi-machine opens merged thread list (no blocking picker)",
+        top == Agent._sidebarWidget and Agent._sidebarWidget ~= nil,
+        "top=" .. tostring(top and top._class_name) .. " info=" .. tostring(last_infomessage_text()):gsub("\n", " | ")
+            .. " reqs=" .. table.concat(req_urls, ","))
+    local by_id = {}
+    for _, e in ipairs(Agent._sidebarEntries or {}) do
+        if e.kind == "thread" and e.t then by_id[e.t.threadId] = e.t end
+    end
+    check("Merged thread list includes both machines", by_id["thread-desk-1"] ~= nil
+        and by_id["thread-mac-1"] ~= nil)
+    check("Merged thread rows carry machine names",
+        by_id["thread-desk-1"] and by_id["thread-desk-1"]._machineName == "Desk"
+        and by_id["thread-mac-1"] and by_id["thread-mac-1"]._machineName == "Mac")
+    check("Merged sidebar renders machine labels", has_text(Agent._sidebarWidget, "Desk", 0)
+        and has_text(Agent._sidebarWidget, "Mac", 0))
+    local saw_desk, saw_mac = false, false
+    for i = before + 1, #records.http_requests do
+        local r = records.http_requests[i]
+        if r.url:find("192.168.1.2", 1, true) then
+            saw_desk = saw_desk or (r.auth == "Bearer desk-key" and not r.proxy)
+        elseif r.url:find("100.64.0.7", 1, true) then
+            saw_mac = saw_mac or (r.auth == "Bearer mac-key" and r.proxy == "http://127.0.0.1:1056")
+        end
+    end
+    check("Each machine fetched with its own credentials/proxy", saw_desk and saw_mac)
+
+    local desk = Agent._machineSessions[1]
+    local mac = Agent._machineSessions[2]
+    check("Machines isolate storage", desk and mac and desk._storagePrefix ~= mac._storagePrefix
+        and desk._machineName == "Desk" and mac._machineName == "Mac")
+    local mac_row = nil
+    for i = classes_before + 1, #records.classes do
+        local o = records.classes[i]
+        if o._class_name == "InputContainer" and type(o.onTap) == "function"
+            and has_text(o, "Mac work", 0) then
+            mac_row = o
+            break
+        end
+    end
+    check("Mac thread row is tappable", mac_row ~= nil)
+    if mac_row then mac_row:onTapSelect() end
+    local last = records.http_requests[#records.http_requests]
+    check("Opening a Mac thread routes to Mac session credentials",
+        last and last.url:find("100.64.0.7", 1, true) and last.auth == "Bearer mac-key"
+        and last.proxy == "http://127.0.0.1:1056")
+    check("Opened thread is bound to Mac session",
+        Agent._activeThreadSession == mac and mac._lastThreadWidget ~= nil)
+
+    local cb = find_callback(mac._lastThreadWidget, "Mac")
+    check("Thread view shows machine control", cb ~= nil)
+    local okc, errc = pcall(cb)
+    check("In-thread machine control opens picker without crashing", okc, tostring(errc))
+    local picker = UIManagerStub:getTopWidget()
+    check("Machine picker lists All machines, Desk, Mac, Cancel",
+        picker and picker.title == "Choose machine"
+        and menu_item_with(picker, "All machines") ~= nil
+        and menu_item_with(picker, "Desk") ~= nil
+        and menu_item_with(picker, "Mac") ~= nil
+        and menu_item_with(picker, "Cancel") ~= nil)
+    if picker and menu_item_with(picker, "Desk") then
+        menu_item_with(picker, "Desk").callback()
+    end
+    check("Picking Desk filters the list to Desk and clears active thread",
+        Agent._machineFilter == 1 and Agent._activeThreadSession == nil)
+    local filtered_desk, filtered_mac = false, false
+    for _, e in ipairs(Agent._sidebarEntries or {}) do
+        if e.kind == "thread" and e.t then
+            if e.t.threadId == "thread-desk-1" then filtered_desk = true end
+            if e.t.threadId == "thread-mac-1" then filtered_mac = true end
+        end
+    end
+    check("Filtered machine list shows only Desk threads", filtered_desk and not filtered_mac)
+
+    Agent:openMachine()
+    local all_desk, all_mac = false, false
+    for _, e in ipairs(Agent._sidebarEntries or {}) do
+        if e.kind == "thread" and e.t then
+            if e.t.threadId == "thread-desk-1" then all_desk = true end
+            if e.t.threadId == "thread-mac-1" then all_mac = true end
+        end
+    end
+    check("Reopening T3 Kindle returns to all machines", Agent._machineFilter == nil
+        and all_desk and all_mac)
+
+    Agent._machines[2].proxy = "broken"
+    before = #records.http_requests
+    Agent:openMachine(true)
+    check("Malformed machine config blocks switching", last_infomessage_text():find("Check machines", 1, true) ~= nil
+        and #records.http_requests == before)
+    f = assert(io.open(cfg, "w"))
+    f:write(saved)
+    f:close()
+    UIManagerStub.scheduleIn = saved_schedule
+    _G.__fixture_fn = nil
+end
+machine_tests()
 screen_matrix()
 
 _G._RESULTS = table.concat(lines, "\n")

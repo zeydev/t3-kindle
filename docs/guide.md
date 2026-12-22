@@ -33,6 +33,35 @@ Use **Search threads** to find a title, project, model or message. A first searc
 
 Inside a thread, page through longer replies and tap a folded activity entry for details. Tap **Message** to compose a follow-up. For a new conversation, choose **New**, select a project, write the prompt and choose a model. **Start and send** submits the prompt to T3 Code.
 
+## Switch computers
+
+Install the companion on each computer, with T3 Code running on each one. Choose manual transfer during setup so each installer prepares its own private copy of `agentcompanion.koplugin/config.lua`. Keep the desktop session files on their respective computers.
+
+Back up the Kindle's existing configuration privately. Install one copy of the plugin on the Kindle. Replace the contents of its `config.lua` with a single table like this one. Copy each computer's own `base_url` and `proxy` from its generated configuration. Use short, distinct names.
+
+```lua
+return {
+    machines = {
+        { name = "Desk", base_url = "http://100.64.0.2:8765/DESK_TOKEN",
+          proxy = "http://127.0.0.1:1056" },
+        { name = "Mac", base_url = "http://100.64.0.3:8765/MAC_TOKEN",
+          proxy = "http://127.0.0.1:1056" },
+    },
+}
+```
+
+This example uses [Tailscale](../TAILSCALE-SETUP.md). For a trusted LAN entry, use its generated LAN address and omit the proxy. LAN traffic is unencrypted. Never put another machine in `fallback_urls`. Each entry needs its own companion address and token. Keep this file private.
+
+Restart KOReader. Open **Tools > T3 Kindle** to see threads from every computer in one combined list. The header says **All machines**, and each row shows its computer's name next to the machine icon. If one computer is offline, the other computers' threads still load.
+
+To filter the list to one computer, open a thread and tap **Machine** to choose **All machines**, a computer, or **Cancel**. Picking a computer closes the thread and lists only that computer's threads; **All machines** lists them all again. Reopening T3 Kindle from Tools also returns to **All machines**. While a thread is running, the control reads **Machine (stop first)**; stop the turn before switching.
+
+Choosing another machine leaves existing work running where it started. The list connects directly to each companion and does not discover linked T3 environments. To continue the same conversation elsewhere, finish or stop the current turn, use **Continue on another machine** in T3 Code, then open the destination on the Kindle and refresh. The original thread becomes read-only in T3 Code.
+
+A plain single-connection `config.lua` (just `base_url`, without `machines`) skips machine names and the picker.
+
+When updating, keep your custom `config.lua`. If one computer's address or token changes, update its entry yourself and restart KOReader.
+
 ## Choose a model
 
 Tap the model name in the bottom bar to switch models. Tap the effort level beside it to change reasoning effort when available. Use **Options (keep model)** for additional controls. **Apply** saves staged changes, **Cancel** discards them and **Default** removes an override.

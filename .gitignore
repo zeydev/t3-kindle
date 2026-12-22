@@ -1,3 +1,7 @@
+# Local agent instructions - keep out of the public repo
+AGENTS.md
+CLAUDE.md
+
 # Secrets - never commit
 token.txt
 t3_bearer.txt

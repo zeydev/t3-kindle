@@ -84,6 +84,10 @@ The agent needs access to the repository. You can also give it the extracted rel
 
 </details>
 
+## Multiple computers
+
+[Combine multiple computers](docs/guide.md#switch-computers) in one thread list. Each row shows its computer's name, and you can filter the list to one computer from inside a thread. Each computer keeps its own threads, drafts and caches. Use T3 Code on the desktop to move a conversation.
+
 ## Quick gestures
 
 | Where you are | Swipe left | Swipe right |
