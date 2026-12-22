@@ -317,6 +317,51 @@ local function rows_since(idx)
     end
     return rows
 end
+local row_test = {}
+function row_test.has_text(w, substr, depth, seen)
+    if type(w) ~= "table" then return false end
+    depth = depth or 0
+    if depth > 16 then return false end
+    seen = seen or {}
+    if seen[w] then return false end
+    seen[w] = true
+    if type(w.text) == "string" and w.text:find(substr, 1, true) then return true end
+    for _, v in pairs(w) do
+        if type(v) == "table" and row_test.has_text(v, substr, depth + 1, seen) then return true end
+    end
+    return false
+end
+function row_test.has_image(w, needle, depth, seen)
+    if type(w) ~= "table" then return false end
+    depth = depth or 0
+    if depth > 16 then return false end
+    seen = seen or {}
+    if seen[w] then return false end
+    seen[w] = true
+    if w._class_name == "ImageWidget" and type(w.file) == "string"
+        and (not needle or w.file:find(needle, 1, true)) then
+        return true
+    end
+    for _, v in pairs(w) do
+        if type(v) == "table" and row_test.has_image(v, needle, depth + 1, seen) then return true end
+    end
+    return false
+end
+function row_test.block_lines(row)
+    local content = row and (row.row_child or row[1])
+    local inner = content and content[1]
+    if inner and inner._class_name == "VerticalGroup" then
+        return inner
+    end
+    return nil
+end
+function row_test.find_row(rows, substr)
+    for _, r in ipairs(rows) do
+        if row_test.has_text(r, substr) then return r end
+    end
+    return nil
+end
+
 local function textbox_with(substr)
     for i = #records.classes, 1, -1 do
         local o = records.classes[i]
@@ -353,6 +398,19 @@ check("T2h separator line built between chats (not inside a chat)", count_of_cla
     "lines=" .. count_of_class("LineWidget"))
 check("T2i provider icon widgets built for thread rows", count_of_class("ImageWidget") >= 2,
     "icons=" .. count_of_class("ImageWidget"))
+do
+    local single_row = row_test.find_row(srows, "Test One")
+    local single_lines = row_test.block_lines(single_row)
+    check("T2j single-machine row keeps provider icons on the title line",
+        single_row ~= nil and single_row.dimen ~= nil and single_row.dimen.h == 140
+        and single_lines ~= nil and #single_lines == 3
+        and single_lines[3] and single_lines[3]._class_name == "HorizontalGroup"
+        and row_test.has_text(single_lines[3], "Test One")
+        and row_test.has_image(single_lines[3])
+        and not row_test.has_image(single_row, "ui-machine.png"),
+        single_row and ("h=" .. tostring(single_row.dimen and single_row.dimen.h)
+            .. " lines=" .. tostring(single_lines and #single_lines)) or "row missing")
+end
 
 -- T2b: tapping the Test One block (1st SidebarRow) opens its thread
 _G.__fixture = {
@@ -2713,6 +2771,18 @@ local function machine_tests()
         and by_id["thread-mac-1"] and by_id["thread-mac-1"]._machineName == "Mac")
     check("Merged sidebar renders machine labels", has_text(Agent._sidebarWidget, "Desk", 0)
         and has_text(Agent._sidebarWidget, "Mac", 0))
+    local merged_rows = rows_since(classes_before)
+    local merged_mac_row = row_test.find_row(merged_rows, "Mac work")
+    local merged_mac_lines = row_test.block_lines(merged_mac_row)
+    check("Machine rows keep provider icons on the machine line",
+        merged_mac_row ~= nil and merged_mac_row.dimen ~= nil and merged_mac_row.dimen.h == 188
+        and merged_mac_lines ~= nil and #merged_mac_lines == 5
+        and not row_test.has_image(merged_mac_lines[3])
+        and merged_mac_lines[5] and row_test.has_text(merged_mac_lines[5], "Mac")
+        and row_test.has_image(merged_mac_lines[5], "ui-machine.png")
+        and row_test.has_image(merged_mac_lines[5], "codex.png"),
+        merged_mac_row and ("h=" .. tostring(merged_mac_row.dimen and merged_mac_row.dimen.h)
+            .. " lines=" .. tostring(merged_mac_lines and #merged_mac_lines)) or "row missing")
     local saw_desk, saw_mac = false, false
     for i = before + 1, #records.http_requests do
         local r = records.http_requests[i]

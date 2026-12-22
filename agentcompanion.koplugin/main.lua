@@ -4195,7 +4195,15 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         return math.max(px, math.ceil(px * scale / 206))
     end
     local bounded_rows = compact_layout() or scale > 206
-    local BLOCK_H, SLIM_H, SECT_H, MORE_H, SWIPE_H = grow(188), grow(76), grow(52), grow(56), grow(54)
+    local BLOCK_H, BLOCK_TWO_LINE_H, SLIM_H, SECT_H, MORE_H, SWIPE_H =
+        grow(188), grow(140), grow(76), grow(52), grow(56), grow(54)
+    local function blockRowHeight(t)
+        local machine_name = t and t._machineName
+        if machine_name and machine_name ~= "" then
+            return BLOCK_H
+        end
+        return BLOCK_TWO_LINE_H
+    end
 
     -- R11 readability: glyph-measured truncation for one-line titles.
     -- Char-count caps (floor(w/18)) leave visible space unused on
@@ -4547,6 +4555,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
             }
         end
         local machine_name = t._machineName
+        local has_machine = machine_name ~= nil and machine_name ~= ""
         local function row_title(w, text_override)
             local title_text = text_override or t.title or tid or "?"
             if bounded_rows then
@@ -4637,6 +4646,9 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         end
         local right_w = math.min(grow(310), math.floor(content_w * 0.32))
         local title_w = content_w - 16
+        if not has_machine and icons_w > 0 then
+            title_w = title_w - icons_w - 6
+        end
         local project_w = content_w - 76 - right_w
         local project
         if bounded_rows then
@@ -4645,37 +4657,37 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         else
             project = tb(trunc_w(proj_name, project_w, 15), 15, project_w)
         end
-        -- T3 default row layout: project line on top, title in the middle,
-        -- environment (machine) label at bottom left with provider icons at
-        -- bottom right.  T3 shows the environment even with one machine; we
-        -- show it whenever the thread is tagged with a machine name.
+        -- T3 default row layout: project line on top, title below. A machine-
+        -- tagged thread adds the bottom line with the machine label at left
+        -- and provider icons at right. Without a machine label, an otherwise
+        -- empty bottom line folds, so provider icons join the title line.
         local bottom_children = {}
-        local has_machine = machine_name ~= nil and machine_name ~= ""
-        local label_w = content_w - 16 - icons_w - ((has_machine and icons_w > 0) and 8 or 0)
-        if label_w < 24 then label_w = math.max(24, content_w - 16 - icons_w) end
-        if has_machine or icons_w > 0 then
-            if has_machine then
-                local icon_path = self.path .. "/icons/ui-machine.png"
-                local icon_size = 26
-                local text_w = label_w
-                local parts = {}
-                if icon_exists(icon_path) and label_w > icon_size + 40 then
-                    parts[#parts + 1] = ImageWidget:new{ file = icon_path, width = icon_size, height = icon_size }
-                    parts[#parts + 1] = HorizontalSpan:new{ width = 8 }
-                    text_w = label_w - icon_size - 8
-                end
-                parts[#parts + 1] = fixed_line(machine_name, 15, text_w)
-                bottom_children[#bottom_children + 1] = HorizontalGroup:new(parts)
-            else
-                bottom_children[#bottom_children + 1] = HorizontalSpan:new{ width = math.max(0, label_w) }
+        if has_machine then
+            local label_w = content_w - 16 - icons_w - (icons_w > 0 and 8 or 0)
+            if label_w < 24 then label_w = math.max(24, content_w - 16 - icons_w) end
+            local icon_path = self.path .. "/icons/ui-machine.png"
+            local icon_size = 26
+            local text_w = label_w
+            local parts = {}
+            if icon_exists(icon_path) and label_w > icon_size + 40 then
+                parts[#parts + 1] = ImageWidget:new{ file = icon_path, width = icon_size, height = icon_size }
+                parts[#parts + 1] = HorizontalSpan:new{ width = 8 }
+                text_w = label_w - icon_size - 8
             end
+            parts[#parts + 1] = fixed_line(machine_name, 15, text_w)
+            bottom_children[#bottom_children + 1] = HorizontalGroup:new(parts)
             if icons_w > 0 then
-                if has_machine then
-                    bottom_children[#bottom_children + 1] = HorizontalSpan:new{ width = 8 }
-                end
+                bottom_children[#bottom_children + 1] = HorizontalSpan:new{ width = 8 }
                 for _, iw in ipairs(icon_widgets) do
                     bottom_children[#bottom_children + 1] = iw
                 end
+            end
+        end
+        local title_children = { row_title(title_w) }
+        if not has_machine and #icon_widgets > 0 then
+            title_children[#title_children + 1] = HorizontalSpan:new{ width = 6 }
+            for _, iw in ipairs(icon_widgets) do
+                title_children[#title_children + 1] = iw
             end
         end
         local block_children = {
@@ -4685,8 +4697,8 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
                 project,
                 status_widget(right_w),
             },
-            VerticalSpan:new{ width = 5 },
-            row_title(title_w),
+            VerticalSpan:new{ width = has_machine and 5 or 6 },
+            HorizontalGroup:new(title_children),
         }
         if #bottom_children > 0 then
             block_children[#block_children + 1] = VerticalSpan:new{ width = 4 }
@@ -4707,7 +4719,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         end
         return SidebarRow:new{
             dimen = Geom:new{ x = 0, y = 0, w = content_w,
-                              h = BLOCK_H + (revealed and SWIPE_H or 0) },
+                              h = blockRowHeight(t) + (revealed and SWIPE_H or 0) },
             onTap = function()
                 if self._swipedTid == tid then
                     self._swipedTid = nil
@@ -4852,7 +4864,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
             if e.t and (e.t.section == "snoozed" or e.t.section == "settled" or e.t.section == "archived") then
                 return SLIM_H + extra + sep
             end
-            return BLOCK_H + extra + sep
+            return blockRowHeight(e.t) + extra + sep
         elseif e.kind == "more" then
             return MORE_H + sep
         elseif e.kind == "waiting" then
