@@ -28,6 +28,7 @@ local http = require("socket.http")
 local ltn12 = require("ltn12")
 local json = require("json")
 local _ = require("gettext")
+local _unpack = table.unpack or unpack
 
 -- Keep transport and deferred callbacks bound to one machine for their lifetime.
 -- Only the outer plugin registers with KOReader. Sessions share widget imports.
@@ -609,14 +610,6 @@ local function _pretty_model_name(model)
     if parts[#parts] and parts[#parts]:lower() == "free" then
         parts[#parts] = nil
     end
-    -- Some provider ids encode a dotted model version with hyphens
-    -- (claude-opus-5-6). Keep the human label faithful to T3's 5.6 form.
-    for i = #parts - 1, 1, -1 do
-        if parts[i]:match("^%d+$") and parts[i + 1]:match("^%d+$") then
-            parts[i] = parts[i] .. "." .. parts[i + 1]
-            table.remove(parts, i + 1)
-        end
-    end
     local out = {}
     for _, part in ipairs(parts) do
         out[#out + 1] = _pretty_word(part)
@@ -1085,7 +1078,7 @@ local function flow_styled(text, width, faces, links, tap)
     -- R14c (device-verified): VerticalGroup.align defaults to
     -- "center" (verticalgroup.lua:9); chat text must sit flush
     -- left like every other block.
-    return VerticalGroup:new{ align = "left", unpack(line_widgets) }
+    return VerticalGroup:new{ align = "left", _unpack(line_widgets) }
 end
 
 -- KOReader TextBoxWidget inline-bold markers (see tb() in the thread

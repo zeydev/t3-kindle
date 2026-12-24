@@ -2709,10 +2709,15 @@ local function machine_tests()
                   ageLabel = "now", providerIcons = { "codex" } },
             } }
         end
+        if url:find("/api/file?", 1, true) then
+            return { kind = "text", name = "report.md", text = "Report" }
+        end
         if url:find("/api/t/", 1, true) then
             return { thread = { title = is_mac and "Mac work" or "Desk work",
                 status = "completed", model = "m1" },
-                messages = { { role = "user", text = "hi" }, { role = "assistant", text = "hello" } },
+                items = { { kind = "assistant",
+                    text = "See \238\132\1281\238\132\129",
+                    links = { { label = "Report", path = "report.md" } } } },
                 page = 1, pages = 1 }
         end
         return { threads = {} }
@@ -2720,6 +2725,13 @@ local function machine_tests()
     _G.__debug_fixture = true
     _G.__fixture_fn = fixture_all
     _G.__http_ok = true
+    if not FrameContainer.getSize then
+        function FrameContainer:getSize()
+            local s = self[1] and self[1]:getSize() or { w = 0, h = 0 }
+            local pad = (self.bordersize or 0) + (self.padding or 0)
+            return { w = s.w + pad * 2, h = s.h + pad * 2 }
+        end
+    end
     -- The stub fires scheduled callbacks inline; keep the 0.3s open
     -- dispatch but don't let the background sync poll recurse forever.
     local saved_schedule = UIManagerStub.scheduleIn
@@ -2818,7 +2830,31 @@ local function machine_tests()
         last and last.url:find("100.64.0.7", 1, true) and last.auth == "Bearer mac-key"
         and last.proxy == "http://127.0.0.1:1056")
     check("Opened thread is bound to Mac session",
-        Agent._activeThreadSession == mac and mac._lastThreadWidget ~= nil)
+        Agent._activeThreadSession == mac and mac._lastThreadWidget ~= nil,
+        "active=" .. tostring(Agent._activeThreadSession == mac)
+            .. " widget=" .. tostring(mac._lastThreadWidget ~= nil)
+            .. " info=" .. tostring(last_infomessage_text()))
+
+    local machine_link = nil
+    for i = classes_before + 1, #records.classes do
+        local o = records.classes[i]
+        if o.fileLink and o.fileLink.label == "Report" then
+            machine_link = o
+            break
+        end
+    end
+    check("Machine thread shows file link", machine_link ~= nil)
+    if machine_link then
+        machine_link:onTapSelect()
+        local preview_req = records.http_requests[#records.http_requests]
+        check("Preview request uses Mac session credentials and proxy",
+            preview_req and preview_req.url:find("/api/file?", 1, true)
+            and preview_req.url:find("thread=thread-mac-1", 1, true)
+            and preview_req.url:find("path=report.md", 1, true)
+            and preview_req.auth == "Bearer mac-key"
+            and preview_req.proxy == "http://127.0.0.1:1056")
+        UIManagerStub:close(UIManagerStub:getTopWidget())
+    end
 
     local cb = find_callback(mac._lastThreadWidget, "Mac")
     check("Thread view shows machine control", cb ~= nil)

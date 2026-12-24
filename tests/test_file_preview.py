@@ -1,16 +1,14 @@
 import os
 import pytest
 from file_preview import classify_file, resolve_preview_file, FileAccessError
-from companion import _model_pretty_name
-
-def test_model_version_keeps_decimal_separator():
-    assert _model_pretty_name("claude-opus-5-6") == "Claude Opus 5.6"
 
 def test_classifies_all_preview_families():
     expected = {"md":"markdown", "py":"code", "json":"json", "yaml":"yaml",
                 "toml":"toml", "csv":"csv", "xml":"xml", "html":"html",
                 "css":"code", "svg":"svg", "png":"image", "jpeg":"image",
-                "gif":"image", "webp":"image", "pdf":"document", "bin":"unsupported"}
+                "gif":"image", "webp":"image", "pdf":"document", "bin":"unsupported",
+                "aac":"audio", "oga":"audio", "weba":"audio",
+                "avi":"video", "ogv":"video", "webm":"video"}
     for ext, kind in expected.items():
         assert classify_file("x." + ext)[0] == kind
 
@@ -50,10 +48,142 @@ def test_duplicate_names_are_independent(tmp_path):
 def test_real_reply_pipeline():
     from companion import _summarize_item
     item = _summarize_item("assistant_message", "completed", {
-        "text": "See [first](a/same.md), [second](b/same.md), [web](https://example.invalid) and `[code](fake.md)`."
+        "text": ("See [first](a/same.md), [second](b/same.md), "
+                 "[dup.md](a/dup.md), [dup.md](b/dup.md), "
+                 "[**Bold**](c.md#part), [<b>Tag</b>](d.md), "
+                 "[photo](photo%20one.png), [web](https://example.invalid) "
+                 "and `[code](fake.md)`.")
     })
-    assert [link["path"] for link in item["links"]] == ["a/same.md", "b/same.md"]
-    assert "\ue1002\ue101" in item["text"]
+    assert [link["path"] for link in item["links"]] == [
+        "a/same.md", "b/same.md", "a/dup.md", "b/dup.md",
+        "c.md", "d.md", "photo one.png"]
+    assert [link["label"] for link in item["links"]] == [
+        "first", "second", "dup.md · a", "dup.md · b",
+        "Bold", "Tag", "photo"]
+    assert "\ue1007\ue101" in item["text"] and "\ue1008\ue101" not in item["text"]
+
+
+def test_literal_percent_and_file_uri_paths(tmp_path):
+    from file_preview import preview
+    (tmp_path / "report%20final.txt").write_text("literal", encoding="utf-8")
+    result = preview({"path": ["report%20final.txt"]}, [str(tmp_path)], None)
+    assert result["text"] == "literal"
+    (tmp_path / "my file.txt").write_text("spaced", encoding="utf-8")
+    uri = (tmp_path / "my file.txt").as_uri()
+    assert preview({"path": [uri]}, [str(tmp_path)], None)["text"] == "spaced"
+    (tmp_path / "anchor.md").write_text("# Heading", encoding="utf-8")
+    from companion import _strip_markdown
+    links = []
+    _strip_markdown("[Guide](anchor.md#heading)", links=links)
+    assert links == [{"label": "Guide", "path": "anchor.md"}]
+
+
+def test_svg_comments_and_internal_references_render(tmp_path):
+    from file_preview import preview, validate_svg
+    pytest.importorskip("pymupdf")
+    svg = tmp_path / "art.svg"
+    svg.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40">'
+        '<!-- comment --><defs><linearGradient id="g">'
+        '<stop offset="0" stop-color="#000"/><stop offset="1" stop-color="#fff"/>'
+        '</linearGradient></defs><rect id="r" width="60" height="40" fill="url(#g)"/>'
+        '<use href="#r"/></svg>', encoding="utf-8")
+    validate_svg(svg.read_bytes())
+    assert preview({"path": ["art.svg"]}, [str(tmp_path)], None)["image"]
+
+
+@pytest.mark.parametrize("svg", [
+    "<!DOCTYPE svg [<!ENTITY x 'y'>]><svg/>",
+    '<svg><script>alert(1)</script></svg>',
+    '<svg><image href="https://example.invalid/a.png"/></svg>',
+    '<svg><rect fill="url(https://example.invalid/g)"/></svg>',
+    '<svg onload="alert(1)"/><svg/>',
+    '<svg><?xml-stylesheet href="https://example.invalid/x.css"?></svg>',
+    '<svg><a href="data:image/svg+xml;base64,AA=="><rect/></a></svg>',
+])
+def test_svg_blocks_active_and_external_content(svg):
+    from file_preview import validate_svg
+    with pytest.raises(FileAccessError):
+        validate_svg(svg.encode())
+
+
+def _api_file_fixture(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    import companion
+    db = tmp_path / "state.db"
+    con = sqlite3.connect(db)
+    con.executescript("""
+        CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, deleted_at TEXT);
+        CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
+        CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT, payload_json TEXT);
+    """)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "notes.txt").write_text("Project notes", encoding="utf-8")
+    home = tmp_path / "home"
+    attachments = home / "userdata" / "attachments"
+    attachments.mkdir(parents=True)
+    (home / "secret.txt").write_text("Secret", encoding="utf-8")
+    (attachments / "a.txt").write_text("A", encoding="utf-8")
+    (attachments / "data.txt").write_text("Data", encoding="utf-8")
+    (attachments / "id123.txt").write_text("Attachment", encoding="utf-8")
+    con.execute("INSERT INTO projection_projects VALUES (?,?,NULL)", ("p1", str(project)))
+    con.execute("INSERT INTO projection_projects VALUES (?,?,NULL)", ("p2", str(home)))
+    con.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,NULL)",
+                ("t1", "p1", "{}"))
+    con.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,NULL)",
+                ("t2", "p2", "{}"))
+    con.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?)", (
+        "t1", "user_message",
+        json.dumps({"text": "see data.txt", "attachments": [
+            {"id": "id123", "name": "report.txt"}]})))
+    con.commit()
+    con.close()
+    monkeypatch.setattr(companion, "_ro", lambda timeout=3: sqlite3.connect(db))
+    monkeypatch.setattr(companion, "T3_HOME", str(home))
+    monkeypatch.delenv("T3_PROJECT_ROOTS", raising=False)
+    return project, home, attachments
+
+
+def _call_api_file(companion, q):
+    class FakeHandler:
+        def send_json(self, payload, status=200):
+            self.payload, self.status = payload, status
+    fake = FakeHandler()
+    companion.H.api_file(fake, q)
+    return fake.status, fake.payload
+
+
+def test_api_file_scopes_roots_and_attachments(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    import companion
+    project, home, attachments = _api_file_fixture(tmp_path, monkeypatch)
+    assert _call_api_file(companion, {"thread": ["t1"], "path": ["notes.txt"]}) == (
+        200, {"name": "notes.txt", "kind": "text", "page": 1, "text": "Project notes"})
+    cases = [
+        ({"thread": ["t1"], "path": ["../secret.txt"]}, 422),
+        ({"thread": ["t1"], "path": ["notes.txt"], "page": ["nope"]}, 422),
+        ({"thread": ["missing"], "path": ["notes.txt"]}, 404),
+        ({"thread": ["bad/id"], "path": ["notes.txt"]}, 400),
+        ({"thread": ["t1"], "path": ["attachment://a.txt"]}, 422),
+        ({"thread": ["t1"], "path": ["attachment://../data.txt"]}, 422),
+    ]
+    for q, expected in cases:
+        status, payload = _call_api_file(companion, q)
+        assert status == expected, (q, status, payload)
+    status, payload = _call_api_file(companion, {
+        "thread": ["t1"], "path": ["attachment://data.txt"]})
+    assert status == 200 and payload["text"] == "Data"
+    status, payload = _call_api_file(companion, {
+        "thread": ["t1"], "path": ["attachment://id123.txt"]})
+    assert status == 200 and payload["text"] == "Attachment"
+    with patch.object(companion.os.path, "expanduser", lambda value: str(home)):
+        status, payload = _call_api_file(companion, {"thread": ["t2"], "path": ["secret.txt"]})
+        assert status == 422
+        monkeypatch.setenv("T3_PROJECT_ROOTS", str(project))
+        status, payload = _call_api_file(companion, {"thread": ["t2"], "path": ["notes.txt"]})
+        assert status == 200 and payload["text"] == "Project notes"
 
 
 def test_photo_titles_and_empty_alt_text():

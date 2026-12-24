@@ -45,8 +45,8 @@ EXTRA_FORMATS = { "." + ext: kind for kind, extensions in {
     "notebook": "ipynb",
     "database": "db sqlite sqlite3",
     "font": "ttf otf woff woff2",
-    "audio": "mp3 wav ogg flac m4a opus aiff",
-    "video": "mp4 mov webm m4v mkv",
+    "audio": "mp3 wav ogg oga flac aac m4a opus aiff weba",
+    "video": "mp4 mov m4v mkv webm avi ogv",
 }.items() for ext in extensions.split()}
 
 @dataclass(frozen=True)
@@ -80,9 +80,9 @@ def classify_file(path: str) -> tuple[str, str]:
 def resolve_preview_file(requested: str, allowed_roots, *, max_bytes=MAX_BYTES) -> PreviewFile:
     if not isinstance(requested, str) or not requested.strip():
         raise FileAccessError("missing file path")
-    path = unquote(requested)
-    if path.startswith("file:///"):
-        path = path[7:]
+    path = requested
+    if path.lower().startswith("file:///"):
+        path = unquote(path[7:])
     if os.name == "nt" and re.match(r"^/[a-zA-Z]:/", path):
         path = path[1:]
     path = re.sub(r"(?:#L?[0-9]+(?:-L?[0-9]+)?|:[0-9]+(?::[0-9]+)?)$", "", path)
@@ -133,12 +133,12 @@ class StaticHTML(HTMLParser):
         self.stack = []
 
     def local_link(self, value):
-        target = (value or "").strip()
+        target = (value or "").strip().split("#", 1)[0]
         decoded = unquote(target)
         if (not target or len(target) > 2048 or decoded.startswith(("#", "/", "\\"))
                 or ":" in decoded or "\x00" in decoded or ".." in re.split(r"[/\\]", decoded)):
             return None
-        self.links.append({"path": os.path.join(self.directory, target)})
+        self.links.append({"path": os.path.join(self.directory, decoded)})
         return '<a href="kindlefile:%d">' % len(self.links)
 
     def handle_starttag(self, tag, attrs):
@@ -204,8 +204,21 @@ class StaticHTML(HTMLParser):
 
 
 def validate_svg(data):
-    if re.search(rb"(?i)<!|<\?xml-stylesheet|href|url\s*\(|script|@import|image|foreignObject|\x00", data):
+    if b"\x00" in data:
         raise FileAccessError("Embedded or external SVG resources are disabled.")
+    markup = re.sub(rb"(?s)<!--.*?-->", b"", data)
+    if (re.search(rb"(?i)<!", markup)
+            or re.search(rb"(?i)<\?xml-stylesheet", markup)
+            or re.search(rb"(?i)<\s*(?:script|image|foreignObject|iframe|object|embed|audio|video|link)\b", markup)
+            or re.search(rb"(?i)<[^>]+\son[a-z]+\s*=", markup)
+            or re.search(rb"(?i)@import|javascript:|vbscript:", markup)):
+        raise FileAccessError("Embedded or external SVG resources are disabled.")
+    for match in re.finditer(rb"(?i)\b(?:xlink:)?href\s*=\s*(['\"])(.*?)\1", markup, re.S):
+        if not match.group(2).strip().startswith(b"#"):
+            raise FileAccessError("Embedded or external SVG resources are disabled.")
+    for match in re.finditer(rb"(?i)url\s*\(\s*(['\"]?)(.*?)\1\s*\)", markup, re.S):
+        if not match.group(2).strip().startswith(b"#"):
+            raise FileAccessError("Embedded or external SVG resources are disabled.")
 
 
 MAX_IMAGE_PIXELS = 13_000_000
@@ -443,7 +456,8 @@ def _media_preview(data, ext, kind):
             draw.text((45, 30 + i * 140), line, font=font, fill=0)
     else:
         import av
-        fmt = "matroska" if ext in (".webm", ".mkv") else "mov"
+        fmt = ("matroska" if ext in (".webm", ".mkv") else
+               "avi" if ext == ".avi" else "ogg" if ext == ".ogv" else "mov")
         # Force a local container, disallow external streams and playlists.
         with av.open(io.BytesIO(data), format=fmt, options={"protocol_whitelist": "pipe"}) as movie:
             stream = movie.streams.video[0]

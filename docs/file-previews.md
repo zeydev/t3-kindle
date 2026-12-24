@@ -64,6 +64,8 @@ URLs and hidden or aria-hidden elements. In-page anchors display as text.
 
 Markdown images also open by tapping their labels.
 Source and structured text use paged monospace text.
+SVG comments and internal #id paint references render; scripts, event
+handlers and external references are rejected.
 Text accepts UTF-8 and UTF-16 with a byte order mark. Mermaid files show
 source. Unknown extensions and unrecognized binary files are unsupported.
 
@@ -80,8 +82,8 @@ Restart the companion after installing them. No extra Kindle packages are requir
 | ZIP, JAR, TAR, TGZ, GZ | Member names and sizes or expanded size | Standard library |
 | SQLite, SQLite3, DB | Schema object names from an in-memory copy | Python with SQLite deserialize support |
 | IPYNB | Cell source without outputs | Standard library |
-| MP3, WAV, OGG, FLAC, M4A, Opus, AIFF | Duration and stream details | mutagen |
-| MP4, MOV, M4V, MKV, WebM | First video frame | av and Pillow |
+| MP3, WAV, OGG, OGA, FLAC, AAC, M4A, Opus, AIFF, WEBA | Duration and stream details | mutagen |
+| MP4, MOV, M4V, MKV, WebM, AVI, OGV | First video frame | av and Pillow |
 | TTF, OTF, WOFF, WOFF2 | Alphabet and numeral sample if FreeType supports the font | Pillow |
 
 Document previews omit original layout, embedded images, macros and active content.
@@ -94,9 +96,12 @@ domain [portrait of Eileen Collins](https://flic.kr/p/r9qvLn) via scikit-image.
 The plugin sends the thread ID and path to /api/file on the same machine with
 the existing bearer header, proxy rules and response cap. Relative links use
 the thread worktree or project root. Extra trusted roots can be configured with
-T3_PROJECT_ROOTS using the host path separator. Only add directories intended
-for sharing. Attachment filenames must be mentioned in the thread. Paths are
-canonicalized and traversal is rejected. Downloads stay in memory. Input limits
+T3_PROJECT_ROOTS using the host path separator. A project whose root is the
+user's home directory is refused. Only add directories intended for sharing.
+Attachment filenames must be mentioned in the thread or listed as message
+attachments. Links drop #fragment anchors to open the file itself; duplicate
+basenames get a parent-folder suffix like T3. Paths are canonicalized and
+traversal is rejected. Downloads stay in memory. Input limits
 are 8 MiB for documents and text, 12 MiB and 13 megapixels for raster images,
 300,000 characters for text, and 2.8 MB per rendered JPEG. HTML accepts up to
 2 MiB of source. Reader accepts up to 300,000 characters of sanitized markup.

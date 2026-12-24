@@ -87,26 +87,22 @@ def screenshot(ip, out_png):
 
 
 def restart(ip):
-    def readers():
-        result = ssh(ip, "ps -eo pid,ppid,args")
-        result.check_returncode()
-        return [(pid, parent) for pid, parent in re.findall(
-            r"^ *([0-9]+) +([0-9]+) +[.]/luajit [.]/reader[.]lua *$", result.stdout, re.M)]
-    processes = readers()
-    children = {pid for pid, _ in processes}
-    mains = [pid for pid, parent in processes if parent not in children]
-    if mains:
-        ssh(ip, "kill -TERM " + " ".join(mains)).check_returncode()
-        for _ in range(10):
-            time.sleep(2)
-            if not readers():
-                break
-        else:
-            raise RuntimeError("KOReader is still running. Refusing duplicate launch.")
-        time.sleep(6)
-    if readers():
-        raise RuntimeError("KOReader already relaunched")
-    ssh(ip, f"setsid sh /mnt/us/documents/KOReader.sh </dev/null >{DEV_SETTINGS}/launch.log 2>&1 &").check_returncode()
+    # Launch exactly like the library scriptlet does.
+    # SIGKILL (-9): KOReader catches SIGTERM for graceful exit and hangs,
+    # so plain kill leaves every previous instance alive. Kill launcher
+    # shells FIRST (pattern [k]oreader.sh avoids matching this SSH shell's
+    # own cmdline): a surviving parent koreader.sh runs exit cleanup and
+    # deletes /var/tmp/koreader.sh under the new instance, tripping the
+    # "startup script updated" dialog every boot.
+    restart_cmd = (
+        "pkill -9 -f '[k]oreader.sh' 2>/dev/null; sleep 1; "
+        "pkill -9 -x luajit 2>/dev/null; pkill -9 luajit 2>/dev/null; sleep 2; "
+        f"setsid sh /mnt/us/documents/KOReader.sh </dev/null >{DEV_SETTINGS}/launch.log 2>&1 &"
+    )
+    try:
+        ssh(ip, restart_cmd, timeout=30)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def capture_links(ip, tid, output):

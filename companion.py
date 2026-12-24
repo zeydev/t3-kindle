@@ -1076,13 +1076,6 @@ def _model_pretty_name(model):
     # T3 picker name drops the trailing seat suffix ("... Free").
     if parts and parts[-1].lower() == "free":
         parts = parts[:-1]
-    # Provider ids commonly encode dotted versions as hyphenated segments
-    # (claude-opus-5-6). Match T3's human label, Claude Opus 5.6.
-    i = len(parts) - 2
-    while i >= 0:
-        if parts[i].isdigit() and parts[i + 1].isdigit():
-            parts[i:i + 2] = [parts[i] + "." + parts[i + 1]]
-        i -= 1
     for part in parts:
         low = part.lower()
         if re.fullmatch(r"[0-9][0-9.\-]*", part) or re.fullmatch(r"v[0-9].*", low):
@@ -1458,12 +1451,20 @@ def _strip_markdown(s, render_bold=True, links=None):
             label, target = m.groups()
             label = re.sub(r"\ue000(\d+)\ue001", lambda x: _code_spans[int(x[1])][1]
                            if int(x[1]) < len(_code_spans) else "", label)
+            label = re.sub(r"</?[a-z][^>\n]*>", "", label, flags=re.I)
+            label = re.sub(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1", r"\2", label, flags=re.S)
+            label = label.replace("`", "").strip()
             # An optional Markdown title is not part of the local filename.
             target = re.sub(r"""\s+(?:"[^"]*"|'[^']*')$""", "", target.strip()).strip("<>")
             if (target.startswith(("#", "//", "\\")) or
                     re.match(r"(?i)^(?!file:///|attachment://|[a-z]:[/\\])[a-z][\w+.-]*:", target)):
                 return label
-            links.append({"label": label or re.split(r"[/\\]", target)[-1], "path": target})
+            # A #fragment or #L10 anchor selects a location inside the file.
+            file_target = target.split("#", 1)[0]
+            if not file_target:
+                return label
+            decoded = unquote(file_target)
+            links.append({"label": label or re.split(r"[/\\]", decoded)[-1], "path": decoded})
             return "\ue100%d\ue101" % len(links)
         s = re.sub(r"!?\[([^\]\n]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)", link, s)
     s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
@@ -1560,6 +1561,37 @@ def _prompt_digest(text):
     return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:24]
 
 
+def _disambiguate_link_labels(links):
+    """Keep duplicate basenames distinct like T3's fileLinkLabel."""
+    groups = {}
+    for link in links:
+        base = re.split(r"[/\\]", link["path"].split("#", 1)[0].split("?", 1)[0])[-1]
+        if not link.get("label") or link["label"].strip().lower() == base.lower():
+            groups.setdefault(base, []).append(link)
+    for base, group in groups.items():
+        if len(group) < 2:
+            continue
+        parents = []
+        for link in group:
+            target = link["path"].split("#", 1)[0].split("?", 1)[0]
+            parents.append([s for s in re.split(r"[/\\]", target) if s][:-1])
+        counts = {}
+        for segments in parents:
+            for depth in range(1, len(segments) + 1):
+                suffix = "/".join(segments[-depth:])
+                counts[suffix] = counts.get(suffix, 0) + 1
+        for link, segments in zip(group, parents):
+            if not segments:
+                continue
+            depth = len(segments)
+            for candidate in range(1, len(segments) + 1):
+                if counts["/".join(segments[-candidate:])] == 1:
+                    depth = candidate
+                    break
+            depth = min(len(segments), max(depth, 2))
+            link["label"] = base + " · " + "/".join(segments[-depth:])
+
+
 def _summarize_item(typ, status, p):
     # Whitelist summary of one turn item for the e-ink thread view.
     # Returns None for items the desktop UI also hides (checkpoints).
@@ -1578,6 +1610,7 @@ def _summarize_item(typ, status, p):
             return None
         item = {"kind": "user" if typ == "user_message" else "assistant", "text": text}
         if links:
+            _disambiguate_link_labels(links)
             item["links"] = links
         if typ == "user_message":
             item["promptDigest"] = _prompt_digest(raw_text)
@@ -3512,22 +3545,51 @@ class H(BaseHTTPRequestHandler):
                 "FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p "
                 "ON t.project_id=p.project_id AND p.deleted_at IS NULL "
                 "WHERE t.thread_id=? AND t.deleted_at IS NULL", (tid,)).fetchone()
-            path = unquote(q.get("path", [""])[0])
+            path = q.get("path", [""])[0]
             attachments = os.path.join(T3_HOME, "userdata", "attachments")
             if path.startswith("attachment://"):
                 name = path[len("attachment://"):]
-                if not name or name != os.path.basename(name) or ":" in name:
+                if (not name or name != os.path.basename(name) or ":" in name
+                        or "\\" in name):
                     return self.send_json({"note": "Access denied."}, 422)
                 path = os.path.join(attachments, name)
-                q = dict(q, path=[path])
-            if path.startswith("file:///"):
+            elif path.startswith("file:///"):
                 path = path[8:] if os.name == "nt" else path[7:]
+            q = dict(q, path=[path])
             if os.path.normcase(os.path.dirname(path)) == os.path.normcase(attachments):
                 name = os.path.basename(path)
-                if not row or not name or not con.execute(
-                        "SELECT 1 FROM orchestration_v2_projection_turn_items "
-                        "WHERE thread_id=? AND type IN ('assistant_message','user_message') "
-                        "AND instr(payload_json,?)>0 LIMIT 1", (tid, name)).fetchone():
+                if not row or not name:
+                    return self.send_json({"note": "Access denied."}, 422)
+                boundary = (r"(?<![A-Za-z0-9._-])" + re.escape(name)
+                            + r"(?![A-Za-z0-9._-])")
+                mentioned = False
+                for (payload_json,) in con.execute(
+                        "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+                        "WHERE thread_id=? AND type IN ('assistant_message','user_message')",
+                        (tid,)):
+                    if not payload_json:
+                        continue
+                    if re.search(boundary, payload_json):
+                        mentioned = True
+                        break
+                    try:
+                        payload = json.loads(payload_json)
+                    except ValueError:
+                        continue
+                    for attachment in (payload.get("attachments") or []):
+                        if not isinstance(attachment, dict):
+                            continue
+                        ext = os.path.splitext(name)[1]
+                        candidates = {str(attachment.get("id") or ""),
+                                      str(attachment.get("name") or "")}
+                        if attachment.get("id") and ext:
+                            candidates.add(str(attachment["id"]) + ext)
+                        if any(os.path.basename(c) == name for c in candidates if c):
+                            mentioned = True
+                            break
+                    if mentioned:
+                        break
+                if not mentioned:
                     return self.send_json({"note": "Access denied."}, 422)
                 row = (attachments, None)
         finally:
