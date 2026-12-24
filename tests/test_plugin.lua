@@ -229,6 +229,7 @@ local preloads = {
     ["ui/widget/verticalgroup"] = VerticalGroup,
     ["ui/widget/container/centercontainer"] = CenterContainer,
     ["ui/widget/container/framecontainer"] = FrameContainer,
+    ["ui/widget/container/underlinecontainer"] = FrameContainer,
     ["device"] = {
         screen = ScreenStub,
         hasKeys = function(self) return self.keys end,
@@ -362,8 +363,8 @@ function row_test.find_row(rows, substr)
     return nil
 end
 
-local function textbox_with(substr)
-    for i = #records.classes, 1, -1 do
+local function textbox_with(substr, since)
+    for i = #records.classes, (since or 0) + 1, -1 do
         local o = records.classes[i]
         if (o._class_name == "TextBoxWidget" or o._class_name == "TextWidget") and type(o.text) == "string"
             and o.text:find(substr, 1, true) then
@@ -1869,6 +1870,8 @@ check("T45b tapping live worked header expands it",
     wrow45 ~= nil and suite_after45 == true and now_row_after45 == false)
 
 -- T46: sidebar shows running subagents only, never the historical total.
+do
+local before_sidebar = #records.classes
 _G.__fixture = {
     threads = {
         { threadId = "t1", title = "Parent Chat", status = "completed", model = "m1",
@@ -1881,7 +1884,8 @@ _G.__fixture = {
 }
 Agent:showThreads()
 check("T46 sidebar shows running subagents only, not totals",
-    textbox_with("2 sub running") ~= nil and textbox_with("269") == nil)
+    textbox_with("2 sub running", before_sidebar) ~= nil and textbox_with("269", before_sidebar) == nil)
+end
 
 -- T47: thread header counts running subagents only.
 _G.__fixture = {
@@ -2865,6 +2869,80 @@ local function machine_tests()
 end
 machine_tests()
 screen_matrix()
+
+
+;(function()
+    _G.__http_ok = true
+    _G.__fixture_fn = nil
+    _G.__fixture = {thread={title="Links",status="completed"},page=1,pages=1,
+        items={{kind="assistant",text="Try \238\132\1281\238\132\129 and \238\132\1282\238\132\129.",
+            links={{label="First",path="a/same.md"},{label="Second",path="b/same.md"}}}}}
+    local start = #records.classes
+    Agent:showThread("previewtest")
+    local targets = {}
+    for _, row in ipairs(rows_since(start)) do
+        if row.fileLink then targets[row.fileLink.label] = row end
+    end
+    check("Two inline file links have independent tap targets", targets.First and targets.Second)
+    if not targets.Second then return end
+    local original = UIManagerStub:getTopWidget()
+    _G.__fixture = {kind="text", name="same.md", text=string.rep("line\n", 25)}
+    targets.Second:onTapSelect()
+    local req = records.http_requests[#records.http_requests]
+    check("Preview uses authenticated session and correct directory", req.auth and req.redirect==false
+        and req.url:find("thread=previewtest",1,true) and req.url:find("b%%2[Ff]same%.md"))
+    last_of_class("ButtonTable").buttons[1][3].callback()
+    last_of_class("ButtonTable").buttons[1][1].callback()
+    check("Preview Back restores exact reply widget", original==UIManagerStub:getTopWidget())
+    package.loaded["mime"] = {unb64=function(s) return s end}
+    package.loaded["ui/renderimage"] = {renderImageData=function() return {} end}
+    package.loaded["ui/widget/imageviewer"] = make_class("ImageViewer")
+    _G.__fixture = {kind="image", name="portrait.heic", image="jpeg", pages=1}
+    Agent:previewFile("previewtest", "portrait.heic", nil, 600)
+    local photo = UIManagerStub:getTopWidget()
+    check("Photo opens in the full-screen viewer with controls", photo._class_name=="ImageViewer"
+        and photo.title_text=="portrait.heic" and photo.image and photo.fullscreen and photo.buttons_visible)
+    UIManagerStub:close(photo)
+    check("Closing photo restores the same reply", UIManagerStub:getTopWidget()==original)
+    local html = make_class("ScrollHtmlWidget")
+    function html:init() self.htmlbox_widget = {page_count=1} end
+    package.loaded["ui/widget/scrollhtmlwidget"] = html
+    local site = {kind="website",name="test.html",page=1,pages=2,image="jpeg",
+        links={{x=0,y=0,w=0.5,h=0.5,path="notes.txt"}}}
+    _G.__fixture = site
+    Agent:previewFile("previewtest", "test.html", nil, 1100)
+    local first = UIManagerStub:getTopWidget()
+    local bar = last_of_class("ButtonTable").buttons[1]
+    check("Website is default and first page disables Prev",
+        records.http_requests[#records.http_requests].url:find("view=website",1,true)
+        and not bar[4].enabled and bar[5].enabled)
+    local canvas = last_of_class("CenterContainer")[1]
+    _G.__fixture = {kind="text",name="notes.txt",text="Hello"}
+    canvas:onSiteTap(nil,{pos={x=10,y=10}})
+    check("Website link opens scoped path", records.http_requests[#records.http_requests].url:find("notes.txt",1,true))
+    last_of_class("ButtonTable").buttons[1][1].callback()
+    check("Nested Back keeps current website page", UIManagerStub:getTopWidget()==first)
+    bar[3].callback()
+    check("Zoom opens native viewer", UIManagerStub:getTopWidget()._class_name=="ImageViewer")
+    UIManagerStub:close(UIManagerStub:getTopWidget())
+    _G.__fixture = {kind="website",name="test.html",page=2,pages=2,image="jpeg"}
+    bar[5].callback()
+    bar = last_of_class("ButtonTable").buttons[1]
+    check("Website Next fetches second page", records.http_requests[#records.http_requests].url:find("page=2",1,true)
+        and bar[4].enabled and not bar[5].enabled)
+    _G.__fixture = {kind="html",name="test.html",html="<p>Hello</p>",links={}}
+    bar[2].callback()
+    check("Reader requests static text", records.http_requests[#records.http_requests].url:find("view=reader",1,true))
+    _G.__fixture = site
+    last_of_class("ButtonTable").buttons[1][2].callback()
+    last_of_class("ButtonTable").buttons[1][1].callback()
+    check("Website and Reader replace each other without stacking", UIManagerStub:getTopWidget()==original)
+    _G.__http_ok=false
+    targets.First:onTapSelect()
+    check("Offline preview gives a visible error", last_of_class("TextWidget").text:find("File unavailable", 1, true))
+    last_of_class("ButtonTable").buttons[1][1].callback()
+    _G.__http_ok=true
+end)()
 
 _G._RESULTS = table.concat(lines, "\n")
 _G._FAILURES = failures

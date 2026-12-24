@@ -5,14 +5,17 @@ waits for the result marker, grabs a framebuffer screenshot, and
 diffs crash.log for new tracebacks. Run under: uv run --with pillow python device_driver.py ...
 """
 import argparse
+import os
+import re
+import tempfile
+import uuid
 import pathlib
 import subprocess
 import sys
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
-KIT = HERE.parent.parent
-KEY = KIT / "09-ssh-wifi" / "id_kindle_pw5"
+KEY = pathlib.Path(os.environ.get("T3_KINDLE_SSH_KEY", pathlib.Path.home() / ".ssh" / "id_kindle_pw5"))
 DEV_SETTINGS = "/mnt/us/koreader/settings/agentcompanion"
 FB_W, FB_H, FB_STRIDE = 1236, 1648, 1248
 
@@ -53,20 +56,107 @@ def scp(ip, local, remote, timeout=120, download=False):
 
 
 def screenshot(ip, out_png):
-    r = ssh(ip, f"dd if=/dev/fb0 of=/mnt/us/agent-shot.raw bs={FB_STRIDE} count={FB_H} 2>/dev/null; echo fb-ok")
-    if "fb-ok" not in r.stdout:
-        return False, r.stdout + r.stderr
-    raw = HERE / "fb-temp.raw"
-    r = scp(ip, raw, "/mnt/us/agent-shot.raw", download=True)
-    if r.returncode != 0:
-        return False, r.stderr
-    ssh(ip, "rm -f /mnt/us/agent-shot.raw")
     from PIL import Image
+    remote = "/tmp/preview-" + uuid.uuid4().hex
+    with tempfile.TemporaryDirectory() as tmp:
+        local = pathlib.Path(tmp) / "shot"
+        try:
+            cmd = f"/usr/sbin/screenshot -f {remote}.png"
+            if ssh(ip, cmd).returncode == 0 and scp(ip, local, remote+".png", download=True).returncode == 0:
+                try:
+                    with Image.open(local) as image:
+                        image.load()
+                        if image.convert("L").getextrema()[0] != image.convert("L").getextrema()[1]:
+                            image.save(out_png)
+                            return True, str(out_png)
+                except OSError:
+                    pass
+            cmd = f"dd if=/dev/fb0 of={remote}.raw bs={FB_STRIDE} count={FB_H} 2>/dev/null"
+            if ssh(ip, cmd).returncode or scp(ip, local, remote+".raw", download=True).returncode:
+                return False, "Framebuffer unavailable"
+            raw = local.read_bytes()
+            if len(raw) != FB_STRIDE * FB_H:
+                return False, "Incomplete framebuffer"
+            image = Image.frombytes("L", (FB_W, FB_H), raw, "raw", "L", FB_STRIDE)
+            if image.getextrema()[0] == image.getextrema()[1]:
+                return False, "Blank framebuffer"
+            image.save(out_png)
+            return True, str(out_png)
+        finally:
+            ssh(ip, f"rm -f {remote}.png {remote}.raw")
 
-    data = raw.read_bytes()
-    rows = b"".join(data[i * FB_STRIDE:i * FB_STRIDE + FB_W] for i in range(FB_H))
-    Image.frombytes("L", (FB_W, FB_H), rows).save(out_png)
-    return True, str(out_png)
+
+def restart(ip):
+    def readers():
+        result = ssh(ip, "ps -eo pid,ppid,args")
+        result.check_returncode()
+        return [(pid, parent) for pid, parent in re.findall(
+            r"^ *([0-9]+) +([0-9]+) +[.]/luajit [.]/reader[.]lua *$", result.stdout, re.M)]
+    processes = readers()
+    children = {pid for pid, _ in processes}
+    mains = [pid for pid, parent in processes if parent not in children]
+    if mains:
+        ssh(ip, "kill -TERM " + " ".join(mains)).check_returncode()
+        for _ in range(10):
+            time.sleep(2)
+            if not readers():
+                break
+        else:
+            raise RuntimeError("KOReader is still running. Refusing duplicate launch.")
+        time.sleep(6)
+    if readers():
+        raise RuntimeError("KOReader already relaunched")
+    ssh(ip, f"setsid sh /mnt/us/documents/KOReader.sh </dev/null >{DEV_SETTINGS}/launch.log 2>&1 &").check_returncode()
+
+
+def capture_links(ip, tid, output):
+    """Load a one-shot developer build. Never enable test flags in release code."""
+    if not re.fullmatch(r"[a-zA-Z0-9:_.-]+", tid):
+        raise ValueError("Invalid thread ID")
+    remote = "/mnt/us/koreader/plugins/agentcompanion.koplugin/main.lua"
+    source = HERE.parent / "agentcompanion.koplugin" / "main.lua"
+    marker = "/tmp/links-" + uuid.uuid4().hex
+    hook = """
+    UIManager:scheduleIn(6, function()
+        self:showThread("THREAD_ID", nil, nil, true)
+        UIManager:scheduleIn(3, function()
+            local file
+            local function visit(w)
+                if type(w) ~= "table" then return end
+                if w.fileLink and w.dimen and w.dimen.y > 0 then
+                    local g = w.dimen
+                    file:write(math.floor(g.x+g.w/2), " ", math.floor(g.y+g.h/2), string.char(10))
+                end
+                for _, child in ipairs(w) do visit(child) end
+            end
+            local top = self:_topWidget()
+            if top and top == self._lastThreadWidget then
+                file = assert(io.open("MARKER", "w"))
+                visit(top)
+                file:close()
+            end
+        end)
+    end)
+""".replace("THREAD_ID", tid).replace("MARKER", marker)
+    anchor = "    self:onDispatcherRegisterActions()"
+    code = source.read_text(encoding="utf-8")
+    assert code.count(anchor) == 1
+    with tempfile.TemporaryDirectory() as directory:
+        build = pathlib.Path(directory) / "main.lua"
+        build.write_text(code.replace(anchor, anchor+hook), encoding="utf-8")
+        try:
+            scp(ip, build, remote).check_returncode()
+            restart(ip)
+            for _ in range(18):
+                time.sleep(3)
+                coords = ssh(ip, f"cat {marker}").stdout.strip()
+                if coords:
+                    print("Visible link centers", coords)
+                    return screenshot(ip, output)[0]
+            return False
+        finally:
+            scp(ip, source, remote).check_returncode()
+            ssh(ip, f"rm -f {marker}")
 
 
 def main():
@@ -75,6 +165,7 @@ def main():
     sys.argv.remove("--developer-build")
     ap = argparse.ArgumentParser()
     ap.add_argument("--ip", required=True)
+    ap.add_argument("--capture-links", type=pathlib.Path)
     ap.add_argument("--action", default="thread", choices=["modeloptions", "search", "icons", "list", "thread", "send", "sidebaropen", "threadclose", "listnext", "usage", "lagprobe"])
     ap.add_argument("--thread-id", default="")
     ap.add_argument("--text", default="autotest hello from device")
@@ -94,6 +185,8 @@ def main():
     ap.add_argument("--no-restart", action="store_true", help="flag only; you reopen KOReader manually")
     ap.add_argument("--keep-flag", action="store_true")
     args = ap.parse_args()
+    if args.capture_links:
+        return 0 if capture_links(args.ip, args.thread_id, args.capture_links) else 1
     if args.action in ("thread", "threadclose", "send", "lagprobe") and not args.thread_id:
         ap.error("--thread-id is required for this action. Use a disposable thread for send or lagprobe.")
 
@@ -144,23 +237,7 @@ def main():
 
     if not args.no_restart:
         print("[4/7] restart KOReader over SSH")
-        # Launch exactly like the library scriptlet does.
-        # SIGKILL (-9): KOReader catches SIGTERM for graceful exit and hangs,
-        # so plain pkill left every previous instance alive (12 stacked mains
-        # fighting over input/framebuffer were found on device 2026-12-14).
-        # Kill launcher shells FIRST (pattern [k]oreader.sh avoids matching
-        # this SSH shell's own cmdline): a surviving parent koreader.sh runs
-        # exit cleanup and deletes /var/tmp/koreader.sh under the new
-        # instance, tripping the "startup script updated" dialog every boot.
-        restart_cmd = (
-            "pkill -9 -f '[k]oreader.sh' 2>/dev/null; sleep 1; "
-            "pkill -9 -x luajit 2>/dev/null; pkill -9 luajit 2>/dev/null; sleep 2; "
-            f"setsid sh /mnt/us/documents/KOReader.sh </dev/null >{DEV_SETTINGS}/launch.log 2>&1 &"
-        )
-        try:
-            ssh(args.ip, restart_cmd, timeout=30)
-        except subprocess.TimeoutExpired:
-            print("note: restart ssh timed out (session may have cycled); polling result anyway")
+        restart(args.ip)
     else:
         print("[4/7] --no-restart: reopen KOReader manually now")
         print("waiting up to 180s for result marker...")
@@ -176,7 +253,7 @@ def main():
         if "\ndone\n" in "\n" + result:
             break
     print("result file:")
-    print(result.strip() or "(empty)")
+    print("received" if result else "(empty)")
     got_done = "done" in result
 
     print("[6/7] screenshot")

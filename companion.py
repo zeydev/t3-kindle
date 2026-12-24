@@ -1076,6 +1076,13 @@ def _model_pretty_name(model):
     # T3 picker name drops the trailing seat suffix ("... Free").
     if parts and parts[-1].lower() == "free":
         parts = parts[:-1]
+    # Provider ids commonly encode dotted versions as hyphenated segments
+    # (claude-opus-5-6). Match T3's human label, Claude Opus 5.6.
+    i = len(parts) - 2
+    while i >= 0:
+        if parts[i].isdigit() and parts[i + 1].isdigit():
+            parts[i:i + 2] = [parts[i] + "." + parts[i + 1]]
+        i -= 1
     for part in parts:
         low = part.lower()
         if re.fullmatch(r"[0-9][0-9.\-]*", part) or re.fullmatch(r"v[0-9].*", low):
@@ -1415,7 +1422,7 @@ def _md_tables(s):
         i += 1
     return "\n".join(out)
 
-def _strip_markdown(s, render_bold=True):
+def _strip_markdown(s, render_bold=True, links=None):
     # E-ink shows raw text: drop markdown signaling (links/headings
     # markers) so replies read clean, keeping the words themselves.
     # Bold is RENDERED like T3: **__text__** becomes KOReader
@@ -1446,6 +1453,19 @@ def _strip_markdown(s, render_bold=True):
     # them as code blocks (mono face, breaks kept) instead of prose
     # paragraphs. Inline `code` spans stay unindented.
     s = re.sub(r"`([^`\n]+)`", lambda m: _protect(m.group(1), "inline"), s)
+    if links is not None:
+        def link(m):
+            label, target = m.groups()
+            label = re.sub(r"\ue000(\d+)\ue001", lambda x: _code_spans[int(x[1])][1]
+                           if int(x[1]) < len(_code_spans) else "", label)
+            # An optional Markdown title is not part of the local filename.
+            target = re.sub(r"""\s+(?:"[^"]*"|'[^']*')$""", "", target.strip()).strip("<>")
+            if (target.startswith(("#", "//", "\\")) or
+                    re.match(r"(?i)^(?!file:///|attachment://|[a-z]:[/\\])[a-z][\w+.-]*:", target)):
+                return label
+            links.append({"label": label or re.split(r"[/\\]", target)[-1], "path": target})
+            return "\ue100%d\ue101" % len(links)
+        s = re.sub(r"!?\[([^\]\n]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)", link, s)
     s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
     s = re.sub(r"</(?:p|div|li|tr|h[1-6])\s*>", "\n", s, flags=re.I)
     s = re.sub(r"<\/?(?:p|div|li|tr|td|th|span|b|strong|em|i|a|ul|ol|pre|code"
@@ -1549,13 +1569,16 @@ def _summarize_item(typ, status, p):
         # Slice BEFORE the (regex-heavy) markdown strip: real payloads
         # run to ~1MB, and the e-ink view shows screenfuls anyway.
         raw_text = str(p.get("text") or "")
-        text = _strip_markdown(raw_text[:20000],
+        links = []
+        text = _strip_markdown(raw_text[:20000], links=links if typ == "assistant_message" else None,
                                render_bold=(typ != "user_message"))
         if len(raw_text) > 20000:
             text += "\n[message truncated for Kindle]"
         if not text.strip():
             return None
         item = {"kind": "user" if typ == "user_message" else "assistant", "text": text}
+        if links:
+            item["links"] = links
         if typ == "user_message":
             item["promptDigest"] = _prompt_digest(raw_text)
         item.update(_item_timing(p))
@@ -3467,6 +3490,8 @@ class H(BaseHTTPRequestHandler):
                 return self.api_thread_live(rest[2])
             if len(rest) == 3 and rest[0] == "api" and rest[1] == "t":
                 return self.api_thread(rest[2], q)
+            if rest and rest[0] == "api" and len(rest) == 2 and rest[1] == "file":
+                return self.api_file(q)
             if rest and rest[0] == "api":
                 return self.send_json({"ok": False, "note": "Not found."}, 404)
             return self.send_page("Not found", "<h1>Not found</h1>", 404)
@@ -3474,6 +3499,52 @@ class H(BaseHTTPRequestHandler):
             if rest and rest[0] == "api":
                 return self.send_json({"ok": False, "note": "PC companion error. Check the desktop app."}, 500)
             return self.send_page("Error", f"<h1>Error</h1><div class='err'><pre>{esc(str(e)[:300])}</pre></div><a class='nav' href='/{TOKEN}/'>Thread list</a>", 500)
+
+    def api_file(self, q):
+        from file_preview import preview, FileAccessError
+        tid = (q.get("thread") or [""])[0]
+        if not _valid_tid(tid):
+            return self.send_json({"note": "Access denied."}, 400)
+        con = _ro(3)
+        try:
+            row = con.execute(
+                "SELECT p.workspace_root, json_extract(t.payload_json, '$.worktreePath') "
+                "FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p "
+                "ON t.project_id=p.project_id AND p.deleted_at IS NULL "
+                "WHERE t.thread_id=? AND t.deleted_at IS NULL", (tid,)).fetchone()
+            path = unquote(q.get("path", [""])[0])
+            attachments = os.path.join(T3_HOME, "userdata", "attachments")
+            if path.startswith("attachment://"):
+                name = path[len("attachment://"):]
+                if not name or name != os.path.basename(name) or ":" in name:
+                    return self.send_json({"note": "Access denied."}, 422)
+                path = os.path.join(attachments, name)
+                q = dict(q, path=[path])
+            if path.startswith("file:///"):
+                path = path[8:] if os.name == "nt" else path[7:]
+            if os.path.normcase(os.path.dirname(path)) == os.path.normcase(attachments):
+                name = os.path.basename(path)
+                if not row or not name or not con.execute(
+                        "SELECT 1 FROM orchestration_v2_projection_turn_items "
+                        "WHERE thread_id=? AND type IN ('assistant_message','user_message') "
+                        "AND instr(payload_json,?)>0 LIMIT 1", (tid, name)).fetchone():
+                    return self.send_json({"note": "Access denied."}, 422)
+                row = (attachments, None)
+        finally:
+            con.close()
+        if not row:
+            return self.send_json({"note": "Access denied."}, 404)
+        root = row[1] or row[0]
+        if root and os.path.realpath(root) == os.path.realpath(os.path.expanduser("~")):
+            root = None
+        roots = [root] + os.environ.get("T3_PROJECT_ROOTS", "").split(os.pathsep)
+        try:
+            result = preview(q, roots, _strip_markdown, attachments=attachments)
+        except FileAccessError as exc:
+            return self.send_json({"note": str(exc)}, 422)
+        except (OSError, ValueError, RuntimeError):
+            return self.send_json({"note": "Cannot read this file."}, 422)
+        self.send_json(result)
 
     def do_POST(self):
         self._req_t0 = time.time()
