@@ -1565,7 +1565,10 @@ def _disambiguate_link_labels(links):
     """Keep duplicate basenames distinct like T3's fileLinkLabel."""
     groups = {}
     for link in links:
-        base = re.split(r"[/\\]", link["path"].split("#", 1)[0].split("?", 1)[0])[-1]
+        path = link.get("path")
+        if not path:
+            continue
+        base = re.split(r"[/\\]", path.split("#", 1)[0].split("?", 1)[0])[-1]
         if not link.get("label") or link["label"].strip().lower() == base.lower():
             groups.setdefault(base, []).append(link)
     for base, group in groups.items():
@@ -3605,7 +3608,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"note": str(exc)}, 422)
         except (OSError, ValueError, RuntimeError):
             return self.send_json({"note": "Cannot read this file."}, 422)
-        if result.get("links"):
+        if result.get("kind") == "markdown" and result.get("links"):
             _disambiguate_link_labels(result["links"])
         self.send_json(result)
 

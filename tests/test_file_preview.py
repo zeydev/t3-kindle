@@ -165,6 +165,20 @@ def _call_api_file(companion, q):
     return fake.status, fake.payload
 
 
+def test_api_file_keeps_website_anchor_links(tmp_path, monkeypatch):
+    import companion
+    import file_preview
+    _api_file_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(file_preview, "preview", lambda *args, **kwargs: {
+        "kind": "website", "name": "site.html", "page": 1, "pages": 2, "image": "AA==",
+        "links": [{"x": 0, "y": 0, "w": 0.5, "h": 0.5, "page": 2}],
+    })
+    status, payload = _call_api_file(companion, {
+        "thread": ["t1"], "path": ["site.html"], "view": ["website"]})
+    assert status == 200 and payload["links"][0]["page"] == 2
+    assert "label" not in payload["links"][0]
+
+
 def test_api_file_scopes_roots_and_attachments(tmp_path, monkeypatch):
     from unittest.mock import patch
     import companion
