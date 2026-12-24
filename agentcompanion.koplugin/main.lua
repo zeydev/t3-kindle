@@ -28,6 +28,7 @@ local http = require("socket.http")
 local ltn12 = require("ltn12")
 local json = require("json")
 local _ = require("gettext")
+local _unpack = table.unpack or unpack
 
 -- Keep transport and deferred callbacks bound to one machine for their lifetime.
 -- Only the outer plugin registers with KOReader. Sessions share widget imports.
@@ -889,7 +890,7 @@ local function _flow_word_w(kind, word, face)
 end
 
 -- Tokenize into { {kind="n"|"b"|"c", text=word-with-trailing-space} }.
-local function _flow_tokenize(text)
+local function _flow_tokenize(text, links)
     local toks = {}
     local i, n = 1, #text
     local mode = "n"
@@ -914,7 +915,13 @@ local function _flow_tokenize(text)
     end
     while i <= n do
         local tri = text:sub(i, i + 2)
-        if tri == FLOW_ON then
+        local _, last, index = text:find("^\238\132\128(%d+)\238\132\129", i)
+        if last and links and links[tonumber(index)] then
+            push_word()
+            local link = links[tonumber(index)]
+            toks[#toks + 1] = { kind = "n", text = link.label, link = link }
+            i = last + 1
+        elseif tri == FLOW_ON then
             push_word()
             mode = "c"
             i = i + 3
@@ -957,11 +964,11 @@ local function _flow_tokenize(text)
     return toks
 end
 
-local function flow_styled(text, width, faces)
-    if not text or not text:find(FLOW_ON, 1, true) then
+local function flow_styled(text, width, faces, links, tap)
+    if not text or (not text:find(FLOW_ON, 1, true) and not (links and text:find("\238\132\128", 1, true))) then
         return nil
     end
-    local toks = _flow_tokenize(text)
+    local toks = _flow_tokenize(text, links)
     local face_of = { n = faces.normal, b = faces.bold, c = faces.mono }
     local lines = {}
     local cur_line = {}
@@ -1027,8 +1034,9 @@ local function flow_styled(text, width, faces)
                 -- the previous token ("bold text ," read wrong).
                 -- A token starting with ,.!?:; merges onto the prior
                 -- token, dropping its trailing space.
+                st.link = tk.link
                 local first = st.text:sub(1, 1)
-                if expanded[#expanded] and expanded[#expanded].kind ~= "nl"
+                if not st.link and expanded[#expanded] and expanded[#expanded].kind ~= "nl"
                     and (first == "," or first == "." or first == "!"
                         or first == "?" or first == ":" or first == ";") then
                     local prev = expanded[#expanded]
@@ -1049,7 +1057,7 @@ local function flow_styled(text, width, faces)
             if cur_w > 0 and cur_w + w > width then
                 flush_line()
             end
-            cur_line[#cur_line + 1] = { text = tk.text, face = face }
+            cur_line[#cur_line + 1] = { text = tk.text, face = face, link = tk.link }
             cur_w = cur_w + w
         end
     end
@@ -1061,14 +1069,16 @@ local function flow_styled(text, width, faces)
     for _, lw in ipairs(lines) do
         local kids = {}
         for _, wd in ipairs(lw) do
-            kids[#kids + 1] = TextWidget:new{ text = wd.text, face = wd.face }
+            local widget = TextWidget:new{ text = wd.text, face = wd.face }
+            if wd.link then widget = tap(widget, wd.link) end
+            kids[#kids + 1] = widget
         end
         line_widgets[#line_widgets + 1] = HorizontalGroup:new(kids)
     end
     -- R14c (device-verified): VerticalGroup.align defaults to
     -- "center" (verticalgroup.lua:9); chat text must sit flush
     -- left like every other block.
-    return VerticalGroup:new{ align = "left", unpack(line_widgets) }
+    return VerticalGroup:new{ align = "left", _unpack(line_widgets) }
 end
 
 -- KOReader TextBoxWidget inline-bold markers (see tb() in the thread
@@ -1437,7 +1447,7 @@ end
 local function build_descriptors(data, expanded)
     expanded = expanded or {}
     local descs = {}
-    local function add_to(list, kind, text, max_chars)
+    local function add_to(list, kind, text, max_chars, links)
         text = sanitize_text(text)
         local first = true
         -- Assistant replies chunk by markdown block (see
@@ -1447,7 +1457,9 @@ local function build_descriptors(data, expanded)
             or split_chunks(text or "", max_chars)
         for _, chunk in ipairs(chunks) do
             if chunk ~= "" or first then
-                list[#list + 1] = { kind = kind, text = chunk, first = first }
+                local d = { kind = kind, text = chunk, first = first }
+                d.links = links
+                list[#list + 1] = d
             end
             first = false
         end
@@ -1693,12 +1705,12 @@ local function build_descriptors(data, expanded)
                         fmode = "stopped"
                     end
                     flush_run(fmode)
-                    add("assistant", it.text or "", 650)
+                    add_to(descs, "assistant", it.text or "", 650, it.links)
                 else
                     if run_has_failed() then
                         flush_run("done")
                     end
-                    add("assistant", it.text or "", 650)
+                    add_to(descs, "assistant", it.text or "", 650, it.links)
                 end
             elseif kind == "todo" then
                 -- Superseded plans collapse to the latest one only.
@@ -6769,6 +6781,213 @@ function AgentCompanion:showApprovals(tid, pendings, after)
     end
 end
 
+function AgentCompanion:previewFile(tid, path, render, width, page, view, replace)
+    local function load_page(number)
+        return http_json("GET", "/api/file?thread=" .. form_encode(tid)
+            .. "&path=" .. form_encode(path) .. "&page=" .. number .. "&view=" .. (view or "website"), nil, 12)
+    end
+    local function unavailable(message)
+        UIManager:show(InfoMessage:new{ modal=true, text=message or _("Companion offline.") })
+    end
+    local data, err = load_page(page or 1)
+    if data and replace then replace() end
+    if not data then
+        data = { name=_("File unavailable"), kind="error", text=err or _("Companion offline.") }
+    end
+    local function decode(encoded)
+        local ok, image = pcall(function()
+            local bytes = require("mime").unb64(encoded)
+            return require("ui/renderimage"):renderImageData(bytes, #bytes, false)
+        end)
+        if ok then return image end
+    end
+    if data.kind == "website" then
+        local CenterContainer = require("ui/widget/container/centercontainer")
+        local dialog
+        local function close_site()
+            if dialog then UIManager:close(dialog); dialog = nil end
+            return true
+        end
+        local function show_site(current)
+            local image = decode(current.image)
+            if not image then return unavailable(_("Cannot decode page.")) end
+            local number, total = current.page, current.pages
+            local function go(n)
+                if n < 1 or n > total or n == number then return true end
+                local next_page, failure = load_page(n)
+                if not next_page or next_page.kind ~= "website" then
+                    return unavailable(failure or _("Website page unavailable. Try Reader."))
+                end
+                show_site(next_page)
+                return true
+            end
+            local function zoom()
+                local copy = decode(current.image)
+                if not copy then return unavailable(_("Cannot decode page.")) end
+                UIManager:show(require("ui/widget/imageviewer"):new{
+                    image=copy, title_text=current.name, modal=true, fullscreen=true,
+                    with_title_bar=true, buttons_visible=true })
+            end
+            local title = single_line(_("Website") .. "   " .. number .. " / " .. total
+                .. "    " .. current.name, 18, width, true)
+            local controls = ButtonTable:new{width=width, buttons={{
+                {text=_("Back"), callback=close_site},
+                {text=_("Reader"), callback=function()
+                    self:previewFile(tid, path, render, width, 1, "reader", close_site)
+                end},
+                {text=_("Zoom"), callback=zoom},
+                {text=_("Prev"), enabled=number>1, callback=function() go(number-1) end},
+                {text=_("Next"), enabled=number<total, callback=function() go(number+1) end},
+            }}}
+            local height = Screen:getHeight()-40-measured_h(title,60)-measured_h(controls,100)
+            local w = math.min(width, math.floor(height * 5 / 6))
+            local h = math.floor(w * 6 / 5)
+            local rect = Geom:new{x=0,y=0,w=w,h=h}
+            local canvas = InputContainer:new{
+                dimen=rect, ges_events={
+                    SiteTap={GestureRange:new{ges="tap",range=rect}},
+                    SiteSwipe={GestureRange:new{ges="swipe",range=rect}},
+                },
+                ImageWidget:new{image=image, image_disposable=true, width=w, height=h},
+            }
+            local owner = self
+            function canvas:onSiteTap(_, ges)
+                local x, y = (ges.pos.x-self.dimen.x)/w, (ges.pos.y-self.dimen.y)/h
+                for _, link in ipairs(current.links or {}) do
+                    if x >= link.x and x <= link.x+link.w and y >= link.y and y <= link.y+link.h then
+                        if link.page then return go(link.page) end
+                        if link.path then
+                            owner:previewFile(tid, link.path, render, width)
+                        end
+                        return true
+                    end
+                end
+                return true
+            end
+            function canvas:onSiteSwipe(_, ges)
+                local d = ges.direction
+                if d=="west" or d=="north" then return go(number+1) end
+                if d=="east" or d=="south" then return go(number-1) end
+                return true
+            end
+            close_site()
+            dialog = InputContainer:new{covers_fullscreen=true, modal=true,
+                onBack=close_site, onClose=close_site,
+                FrameContainer:new{background=Blitbuffer.COLOR_WHITE, padding=12, bordersize=0,
+                    margin=0, width=Screen:getWidth(), height=Screen:getHeight(),
+                    VerticalGroup:new{align="center", title, VerticalSpan:new{width=8},
+                        CenterContainer:new{dimen=Geom:new{w=width,h=height}, canvas}, controls}}}
+            UIManager:show(dialog, "full")
+        end
+        show_site(data)
+        return
+    end
+    if data.image then
+        local image = decode(data.image)
+        if not image then return unavailable(_("Cannot decode image.")) end
+        local pages = tonumber(data.pages) or 1
+        local source = image
+        if pages > 1 then source = { image, image_disposable=true } end
+        local viewer = require("ui/widget/imageviewer"):new{ image=source, title_text=data.name,
+            images_list_nb=pages, images_keep_pan_and_zoom=false,
+            modal=true, fullscreen=true, with_title_bar=true, buttons_visible=true }
+        if pages > 1 then
+            -- Fetch before switching so a failed page leaves the current buffer intact.
+            local switch = viewer.switchToImageNum
+            source[1] = nil
+            function viewer:switchToImageNum(number)
+                local result, failure = load_page(number)
+                if not result then return unavailable(failure) end
+                source[number] = decode(result.image)
+                if not source[number] then return unavailable(_("Cannot decode page.")) end
+                switch(self, number)
+                source[number] = nil
+            end
+        end
+        UIManager:show(viewer)
+        return
+    end
+    if data.kind == "html" and data.html and data.html ~= "" then
+        local dialog, html
+        local function close_html()
+            UIManager:close(dialog)
+            return true
+        end
+        local title = single_line((data.fallback and _("Website unavailable. Reader") or _("Reader"))
+            .. "    " .. data.name, 18, width, true)
+        local controls = ButtonTable:new{ width=width, buttons={{
+            { text=_("Back"), callback=close_html },
+            { text=_("Website"), callback=function()
+                self:previewFile(tid, path, render, width, 1, "website", close_html)
+            end },
+            { text=_("Previous"), callback=function() html:scrollText(-1) end },
+            { text=_("Next"), callback=function() html:scrollText(1) end },
+        }} }
+        local height = Screen:getHeight()-48-measured_h(title,60)-measured_h(controls,100)
+        local ok, widget = pcall(function()
+            return require("ui/widget/scrollhtmlwidget"):new{
+                width=width, height=height, html_body=data.html,
+                default_font_size=Screen:scaleBySize(19),
+                css=[[
+                    body { margin: 0; line-height: 1.3; }
+                    h1, h2, h3 { margin: 0.45em 0; }
+                    table { border-collapse: collapse; width: 100%; }
+                    td, th { border: 1px solid black; padding: 0.3em; }
+                    th, pre, blockquote { background-color: #eee; }
+                    pre, blockquote { padding: 0.5em; margin: 0.5em 0; }
+                    a { color: black; text-decoration: underline; }
+                ]],
+                html_link_tapped_callback=function(link)
+                    local index = tostring(link.uri or link.target or ""):match("^kindlefile:(%d+)$")
+                    local entry = index and data.links[tonumber(index)]
+                    if entry then self:previewFile(tid, entry.path, render, width) end
+                end,
+            }
+        end)
+        if ok and widget.htmlbox_widget.page_count > 0 then
+            html = widget
+            dialog = InputContainer:new{ covers_fullscreen=true, modal=true,
+                onBack=close_html, onClose=close_html,
+                FrameContainer:new{ background=Blitbuffer.COLOR_WHITE, padding=12, bordersize=0, margin=0,
+                    width=Screen:getWidth(), height=Screen:getHeight(),
+                    VerticalGroup:new{ align="left", title, VerticalSpan:new{width=24}, html, controls } } }
+            html.dialog = dialog
+            html.htmlbox_widget.dialog = dialog
+            UIManager:show(dialog, "full")
+            return
+        end
+    end
+    local markdown = data.kind == "markdown" or data.kind == "html"
+    local text = sanitize_text(data.text or "")
+    local chunks = markdown and assistant_chunks(text) or split_chunks(text, 650, 9)
+    if #chunks == 0 or text == "" then chunks = { _("Empty file") } end
+    local dialog
+    local function close()
+        if dialog then UIManager:close(dialog); dialog = nil end
+        return true
+    end
+    local function show(n)
+        close()
+        local body = markdown and render{ kind="assistant", first=true, text=chunks[n], links=data.links }
+            or tb(chunks[n], 15, width, "left", Font:getFace("DroidSansMono.ttf", 15))
+        local title = single_line(data.name .. "    " .. n .. " / " .. #chunks, 20, width, true)
+        local controls = ButtonTable:new{width=width, buttons={{
+            {text=_("Back"), callback=close},
+            {text=_("Previous"), enabled=n>1, callback=function() if n>1 then show(n-1) end end},
+            {text=_("Next"), enabled=n<#chunks, callback=function() if n<#chunks then show(n+1) end end},
+        }}}
+        local gap = Screen:getHeight()-48-measured_h(title,60)-measured_h(controls,100)-measured_h(body,100)
+        dialog = InputContainer:new{ covers_fullscreen=true, modal=true,
+            onBack=close, onClose=close,
+            FrameContainer:new{ background=Blitbuffer.COLOR_WHITE, padding=12, bordersize=0, margin=0,
+                width=Screen:getWidth(), height=Screen:getHeight(),
+                VerticalGroup:new{ align="left", title, VerticalSpan:new{width=24}, body,
+                    VerticalSpan:new{width=math.max(0,gap)}, controls } } }
+        UIManager:show(dialog, "full")
+    end
+    show(1)
+end
+
 function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_only)
     close_note()
     -- R19 QA (DeepSeek lifecycle 1): a buried thread widget from a
@@ -7226,6 +7445,7 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
         elseif d.kind == "user" then
             return "u|" .. content_w .. "|" .. text, false
         elseif d.kind == "assistant" then
+            if d.links then return nil, false end
             return "a|" .. content_w .. "|" .. text, false
         end
         local step_face = (WORKED_KINDS[d.kind] or d.kind == "todo") and 14 or 15
@@ -7423,11 +7643,26 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
             -- with hanging indents (text column aligned under the item
             -- text, not flush left), bigger bold headings, indented
             -- quotes, rules. Blocks are parsed once per desc.
+            local function link_widget(widget, link)
+                local under = require("ui/widget/container/underlinecontainer"):new{
+                    widget, color = Blitbuffer.COLOR_BLACK, linesize = 2, padding = 0,
+                }
+                local size = under:getSize()
+                return SidebarRow:new{
+                    dimen = Geom:new{ x=0, y=0, w=size.w, h=size.h },
+                    fileLink = link,
+                    onTap = function() self:previewFile(tid, link.path, make_block, content_w) end,
+                    under,
+                }
+            end
             d._blocks = d._blocks or parse_md_blocks(d.text)
             if #d._blocks == 0 then
                 return tb_face("", body_face, content_w)
             end
-            local widgets = {}
+            local widgets = { align = "left" }
+            if d.links then
+                widgets[1] = HorizontalSpan:new{ width = content_w }
+            end
             -- HorizontalGroup bottom-aligns rows, so pad a one-line
             -- marker cell (bullet/number) out to the text height:
             -- the marker then sits beside the FIRST line, like T3.
@@ -7457,12 +7692,13 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
                 end
                 if b.t == "h" then
                     local hface = Font:getFace("cfont", heading_size(b.level))
-                    widgets[#widgets + 1] = tb_face(PTF_ON .. b.text .. PTF_OFF, hface, content_w)
+                    widgets[#widgets + 1] = flow_styled(b.text, content_w, flow_faces, d.links, link_widget)
+                        or tb_face(PTF_ON .. b.text .. PTF_OFF, hface, content_w)
                 elseif b.t == "li" then
                     local lvl = b.level or 0
                     local spanw = 4 + lvl * 26
                     -- R14: word-flow when inline code present.
-                    local text_wid = flow_styled(b.text, math.max(60, content_w - spanw - 26), flow_faces)
+                    local text_wid = flow_styled(b.text, math.max(60, content_w - spanw - 26), flow_faces, d.links, link_widget)
                         or tb_face(b.text, body_face, math.max(60, content_w - spanw - 26))
                     widgets[#widgets + 1] = HorizontalGroup:new{
                         HorizontalSpan:new{ width = spanw },
@@ -7478,7 +7714,7 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
                     -- ~19px/char + padding; gap below widened too
                     -- (6px read as zero at reading distance).
                     local mw = 30 + #tostring(b.marker or "") * 13
-                    local text_wid = flow_styled(b.text, math.max(60, content_w - spanw - mw - 12), flow_faces)
+                    local text_wid = flow_styled(b.text, math.max(60, content_w - spanw - mw - 12), flow_faces, d.links, link_widget)
                         or tb_face(b.text, body_face, math.max(60, content_w - spanw - mw - 12))
                     widgets[#widgets + 1] = HorizontalGroup:new{
                         HorizontalSpan:new{ width = spanw },
@@ -7490,7 +7726,7 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
                     -- R14: quotes flow too (16pt faces for the flow).
                     widgets[#widgets + 1] = HorizontalGroup:new{
                         HorizontalSpan:new{ width = 22 },
-                        flow_styled(b.text, math.max(60, content_w - 22), q_faces)
+                        flow_styled(b.text, math.max(60, content_w - 22), q_faces, d.links, link_widget)
                             or tb_face(b.text, body_face16, math.max(60, content_w - 22)),
                     }
                 elseif b.t == "code" then
@@ -7509,7 +7745,7 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
                     -- R14: paragraphs with inline code word-flow so
                     -- code spans render in mono; plain paragraphs keep
                     -- the single-textbox path.
-                    widgets[#widgets + 1] = flow_styled(b.text, content_w, flow_faces)
+                    widgets[#widgets + 1] = flow_styled(b.text, content_w, flow_faces, d.links, link_widget)
                         or tb_face(b.text, body_face, content_w)
                 end
                 prev_b = b

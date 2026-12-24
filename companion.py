@@ -1415,7 +1415,7 @@ def _md_tables(s):
         i += 1
     return "\n".join(out)
 
-def _strip_markdown(s, render_bold=True):
+def _strip_markdown(s, render_bold=True, links=None):
     # E-ink shows raw text: drop markdown signaling (links/headings
     # markers) so replies read clean, keeping the words themselves.
     # Bold is RENDERED like T3: **__text__** becomes KOReader
@@ -1446,6 +1446,27 @@ def _strip_markdown(s, render_bold=True):
     # them as code blocks (mono face, breaks kept) instead of prose
     # paragraphs. Inline `code` spans stay unindented.
     s = re.sub(r"`([^`\n]+)`", lambda m: _protect(m.group(1), "inline"), s)
+    if links is not None:
+        def link(m):
+            label, target = m.groups()
+            label = re.sub(r"\ue000(\d+)\ue001", lambda x: _code_spans[int(x[1])][1]
+                           if int(x[1]) < len(_code_spans) else "", label)
+            label = re.sub(r"</?[a-z][^>\n]*>", "", label, flags=re.I)
+            label = re.sub(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1", r"\2", label, flags=re.S)
+            label = label.replace("`", "").strip()
+            # An optional Markdown title is not part of the local filename.
+            target = re.sub(r"""\s+(?:"[^"]*"|'[^']*')$""", "", target.strip()).strip("<>")
+            if (target.startswith(("#", "//", "\\")) or
+                    re.match(r"(?i)^(?!file:///|attachment://|[a-z]:[/\\])[a-z][\w+.-]*:", target)):
+                return label
+            # A #fragment or #L10 anchor selects a location inside the file.
+            file_target = target.split("#", 1)[0]
+            if not file_target:
+                return label
+            decoded = unquote(file_target)
+            links.append({"label": label or re.split(r"[/\\]", decoded)[-1], "path": decoded})
+            return "\ue100%d\ue101" % len(links)
+        s = re.sub(r"!?\[([^\]\n]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)", link, s)
     s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
     s = re.sub(r"</(?:p|div|li|tr|h[1-6])\s*>", "\n", s, flags=re.I)
     s = re.sub(r"<\/?(?:p|div|li|tr|td|th|span|b|strong|em|i|a|ul|ol|pre|code"
@@ -1540,6 +1561,69 @@ def _prompt_digest(text):
     return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:24]
 
 
+def _disambiguate_link_labels(links):
+    """Keep duplicate basenames distinct like T3's fileLinkLabel."""
+    groups = {}
+    for link in links:
+        path = link.get("path")
+        if not path:
+            continue
+        base = re.split(r"[/\\]", path.split("#", 1)[0].split("?", 1)[0])[-1]
+        if not link.get("label") or link["label"].strip().lower() == base.lower():
+            groups.setdefault(base, []).append(link)
+    for base, group in groups.items():
+        if len(group) < 2:
+            continue
+        parents = []
+        for link in group:
+            target = link["path"].split("#", 1)[0].split("?", 1)[0]
+            parents.append([s for s in re.split(r"[/\\]", target) if s][:-1])
+        counts = {}
+        for segments in parents:
+            for depth in range(1, len(segments) + 1):
+                suffix = "/".join(segments[-depth:])
+                counts[suffix] = counts.get(suffix, 0) + 1
+        for link, segments in zip(group, parents):
+            if not segments:
+                continue
+            depth = len(segments)
+            for candidate in range(1, len(segments) + 1):
+                if counts["/".join(segments[-candidate:])] == 1:
+                    depth = candidate
+                    break
+            depth = min(len(segments), max(depth, 2))
+            link["label"] = base + " · " + "/".join(segments[-depth:])
+
+
+def _attachment_mentioned(con, tid, name):
+    boundary = re.compile(r"(?<![A-Za-z0-9._-])" + re.escape(name)
+                          + r"(?![A-Za-z0-9._-])")
+    ext = os.path.splitext(name)[1]
+    for (payload_json,) in con.execute(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+            "WHERE thread_id=? AND type IN ('assistant_message','user_message')",
+            (tid,)):
+        if not payload_json:
+            continue
+        try:
+            payload = json.loads(payload_json)
+        except ValueError:
+            continue
+        text = payload.get("text")
+        if isinstance(text, str) and boundary.search(text):
+            return True
+        for attachment in (payload.get("attachments") or []):
+            if not isinstance(attachment, dict):
+                continue
+            candidates = {str(attachment.get("id") or ""),
+                          str(attachment.get("name") or "")}
+            if attachment.get("id") and ext:
+                candidates.add(str(attachment["id"]) + ext)
+            if any(os.path.basename(c) == name for c in candidates if c):
+                return True
+    return False
+
+
 def _summarize_item(typ, status, p):
     # Whitelist summary of one turn item for the e-ink thread view.
     # Returns None for items the desktop UI also hides (checkpoints).
@@ -1549,13 +1633,17 @@ def _summarize_item(typ, status, p):
         # Slice BEFORE the (regex-heavy) markdown strip: real payloads
         # run to ~1MB, and the e-ink view shows screenfuls anyway.
         raw_text = str(p.get("text") or "")
-        text = _strip_markdown(raw_text[:20000],
+        links = []
+        text = _strip_markdown(raw_text[:20000], links=links if typ == "assistant_message" else None,
                                render_bold=(typ != "user_message"))
         if len(raw_text) > 20000:
             text += "\n[message truncated for Kindle]"
         if not text.strip():
             return None
         item = {"kind": "user" if typ == "user_message" else "assistant", "text": text}
+        if links:
+            _disambiguate_link_labels(links)
+            item["links"] = links
         if typ == "user_message":
             item["promptDigest"] = _prompt_digest(raw_text)
         item.update(_item_timing(p))
@@ -3467,6 +3555,8 @@ class H(BaseHTTPRequestHandler):
                 return self.api_thread_live(rest[2])
             if len(rest) == 3 and rest[0] == "api" and rest[1] == "t":
                 return self.api_thread(rest[2], q)
+            if rest and rest[0] == "api" and len(rest) == 2 and rest[1] == "file":
+                return self.api_file(q)
             if rest and rest[0] == "api":
                 return self.send_json({"ok": False, "note": "Not found."}, 404)
             return self.send_page("Not found", "<h1>Not found</h1>", 404)
@@ -3474,6 +3564,53 @@ class H(BaseHTTPRequestHandler):
             if rest and rest[0] == "api":
                 return self.send_json({"ok": False, "note": "PC companion error. Check the desktop app."}, 500)
             return self.send_page("Error", f"<h1>Error</h1><div class='err'><pre>{esc(str(e)[:300])}</pre></div><a class='nav' href='/{TOKEN}/'>Thread list</a>", 500)
+
+    def api_file(self, q):
+        from file_preview import preview, FileAccessError, normalize_request_path
+        tid = (q.get("thread") or [""])[0]
+        if not _valid_tid(tid):
+            return self.send_json({"note": "Access denied."}, 400)
+        con = _ro(3)
+        try:
+            row = con.execute(
+                "SELECT p.workspace_root, json_extract(t.payload_json, '$.worktreePath') "
+                "FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p "
+                "ON t.project_id=p.project_id AND p.deleted_at IS NULL "
+                "WHERE t.thread_id=? AND t.deleted_at IS NULL", (tid,)).fetchone()
+            path = q.get("path", [""])[0]
+            attachments = os.path.join(T3_HOME, "userdata", "attachments")
+            if path.startswith("attachment://"):
+                name = path[len("attachment://"):]
+                if (not name or name != os.path.basename(name) or ":" in name
+                        or "\\" in name):
+                    return self.send_json({"note": "Access denied."}, 422)
+                path = os.path.join(attachments, name)
+            else:
+                path = normalize_request_path(path)
+            q = dict(q, path=[path])
+            if os.path.normcase(os.path.dirname(path)) == os.path.normcase(attachments):
+                name = os.path.basename(path)
+                if (not row or not name
+                        or not _attachment_mentioned(con, tid, name)):
+                    return self.send_json({"note": "Access denied."}, 422)
+                row = (attachments, None)
+        finally:
+            con.close()
+        if not row:
+            return self.send_json({"note": "Access denied."}, 404)
+        root = row[1] or row[0]
+        if root and os.path.realpath(root) == os.path.realpath(os.path.expanduser("~")):
+            root = None
+        roots = [root] + os.environ.get("T3_PROJECT_ROOTS", "").split(os.pathsep)
+        try:
+            result = preview(q, roots, _strip_markdown, attachments=attachments)
+        except FileAccessError as exc:
+            return self.send_json({"note": str(exc)}, 422)
+        except (OSError, ValueError, RuntimeError):
+            return self.send_json({"note": "Cannot read this file."}, 422)
+        if result.get("kind") == "markdown" and result.get("links"):
+            _disambiguate_link_labels(result["links"])
+        self.send_json(result)
 
     def do_POST(self):
         self._req_t0 = time.time()

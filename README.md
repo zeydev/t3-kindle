@@ -97,6 +97,13 @@ The agent needs access to the repository. You can also give it the extracted rel
 
 Tap a thread to open it or hold it for more options. While reading, you can also tap the right edge to go forward or the left edge to go back. Open **Tools > T3 Kindle - Gestures** for an offline reminder. [More controls](docs/guide.md#gestures-and-thread-actions)
 
+## Preview linked files
+
+Tap a local file link in an assistant reply. HTML has two views. Website
+preserves the static layout and Reader reflows text for the screen.
+See [file previews](docs/file-previews.md) for optional host dependencies,
+supported formats and access limits.
+
 ## Maintain your installation
 
 On macOS, reopen **T3 Kindle.command** and select the matching action. The launchers below are for Windows.
