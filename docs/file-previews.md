@@ -82,7 +82,7 @@ Restart the companion after installing them. No extra Kindle packages are requir
 | ZIP, JAR, TAR, TGZ, GZ | Member names and sizes or expanded size | Standard library |
 | SQLite, SQLite3, DB | Schema object names from an in-memory copy | Python with SQLite deserialize support |
 | IPYNB | Cell source without outputs | Standard library |
-| MP3, WAV, OGG, OGA, FLAC, AAC, M4A, Opus, AIFF, WEBA | Duration and stream details | mutagen |
+| MP3, WAV, OGG, OGA, FLAC, AAC, M4A, Opus, AIFF, WEBA | Duration and stream details when mutagen supports the container | mutagen |
 | MP4, MOV, M4V, MKV, WebM, AVI, OGV | First video frame | av and Pillow |
 | TTF, OTF, WOFF, WOFF2 | Alphabet and numeral sample if FreeType supports the font | Pillow |
 
@@ -90,7 +90,8 @@ Document previews omit original layout, embedded images, macros and active conte
 Spreadsheet formulas are never evaluated. Archives stay in memory and are never
 unpacked to disk. Only the first frame is shown for videos and animated images.
 Audio and video playback, encrypted documents, DjVu, RTF and disk images are
-unsupported. The sample photograph in fixtures/astronaut.png is NASA's public
+unsupported. Containers without mutagen metadata show an unavailable message.
+The sample photograph in fixtures/astronaut.png is NASA's public
 domain [portrait of Eileen Collins](https://flic.kr/p/r9qvLn) via scikit-image.
 
 The plugin sends the thread ID and path to /api/file on the same machine with
@@ -100,8 +101,8 @@ T3_PROJECT_ROOTS using the host path separator. A project whose root is the
 user's home directory is refused. Only add directories intended for sharing.
 Attachment filenames must be mentioned in the thread or listed as message
 attachments. Links drop #fragment anchors to open the file itself; duplicate
-basenames get a parent-folder suffix like T3. Paths are canonicalized and
-traversal is rejected. Downloads stay in memory. Input limits
+basenames in replies and Markdown previews get a parent-folder suffix like T3.
+Paths are canonicalized and traversal is rejected. Downloads stay in memory. Input limits
 are 8 MiB for documents and text, 12 MiB and 13 megapixels for raster images,
 300,000 characters for text, and 2.8 MB per rendered JPEG. HTML accepts up to
 2 MiB of source. Reader accepts up to 300,000 characters of sanitized markup.

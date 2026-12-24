@@ -100,11 +100,18 @@ def test_svg_comments_and_internal_references_render(tmp_path):
     '<svg onload="alert(1)"/><svg/>',
     '<svg><?xml-stylesheet href="https://example.invalid/x.css"?></svg>',
     '<svg><a href="data:image/svg+xml;base64,AA=="><rect/></a></svg>',
+    '<svg><svg:script>alert(1)</svg:script></svg>',
+    '<svg><use xlink:href="https://example.invalid/s.svg#x"/></svg>',
 ])
 def test_svg_blocks_active_and_external_content(svg):
     from file_preview import validate_svg
     with pytest.raises(FileAccessError):
         validate_svg(svg.encode())
+
+
+def test_svg_allows_encoded_internal_refs():
+    from file_preview import validate_svg
+    validate_svg(b'<svg><rect id="r" fill="url(&#35;g)"/><use href="&#x23;r"/></svg>')
 
 
 def _api_file_fixture(tmp_path, monkeypatch):
@@ -121,6 +128,9 @@ def _api_file_fixture(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
     (project / "notes.txt").write_text("Project notes", encoding="utf-8")
+    (project / "my file.txt").write_text("Spaced", encoding="utf-8")
+    (project / "links.md").write_text(
+        "[dup.md](a/dup.md) [dup.md](b/dup.md)", encoding="utf-8")
     home = tmp_path / "home"
     attachments = home / "userdata" / "attachments"
     attachments.mkdir(parents=True)
@@ -161,6 +171,16 @@ def test_api_file_scopes_roots_and_attachments(tmp_path, monkeypatch):
     project, home, attachments = _api_file_fixture(tmp_path, monkeypatch)
     assert _call_api_file(companion, {"thread": ["t1"], "path": ["notes.txt"]}) == (
         200, {"name": "notes.txt", "kind": "text", "page": 1, "text": "Project notes"})
+    uri = (project / "my file.txt").as_uri()
+    assert _call_api_file(companion, {"thread": ["t1"], "path": [uri]})[0] == 200
+    assert _call_api_file(companion, {
+        "thread": ["t1"], "path": [uri.replace("file:", "FILE:")]})[0] == 200
+    status, payload = _call_api_file(companion, {
+        "thread": ["t1"], "path": ["links.md"]})
+    assert status == 200
+    labels = [link["label"] for link in payload["links"]]
+    assert len(labels) == 2 and labels[0].endswith("/a") and labels[1].endswith("/b")
+    assert all(label.startswith("dup.md · ") for label in labels)
     cases = [
         ({"thread": ["t1"], "path": ["../secret.txt"]}, 422),
         ({"thread": ["t1"], "path": ["notes.txt"], "page": ["nope"]}, 422),

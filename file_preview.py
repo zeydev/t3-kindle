@@ -12,7 +12,7 @@ import os
 import re
 import subprocess
 import zipfile
-from html import escape
+from html import escape, unescape
 from html.parser import HTMLParser
 from urllib.parse import unquote
 from dataclasses import dataclass
@@ -77,14 +77,20 @@ def classify_file(path: str) -> tuple[str, str]:
         return "text", "text/plain; charset=utf-8"
     return "unsupported", mimetypes.guess_type(path)[0] or "application/octet-stream"
 
-def resolve_preview_file(requested: str, allowed_roots, *, max_bytes=MAX_BYTES) -> PreviewFile:
-    if not isinstance(requested, str) or not requested.strip():
-        raise FileAccessError("missing file path")
+def normalize_request_path(requested: str) -> str:
+    """Decode a file:/// URI once; plain filesystem paths stay literal."""
     path = requested
-    if path.lower().startswith("file:///"):
+    if path[:8].lower() == "file:///":
         path = unquote(path[7:])
     if os.name == "nt" and re.match(r"^/[a-zA-Z]:/", path):
         path = path[1:]
+    return path
+
+
+def resolve_preview_file(requested: str, allowed_roots, *, max_bytes=MAX_BYTES) -> PreviewFile:
+    if not isinstance(requested, str) or not requested.strip():
+        raise FileAccessError("missing file path")
+    path = normalize_request_path(requested)
     path = re.sub(r"(?:#L?[0-9]+(?:-L?[0-9]+)?|:[0-9]+(?::[0-9]+)?)$", "", path)
     if (path.startswith(("//", "\\\\")) or "\x00" in path or
             ".." in re.split(r"[/\\]", path) or ":" in os.path.splitdrive(path)[1]):
@@ -203,21 +209,27 @@ class StaticHTML(HTMLParser):
         self.parts.extend("</" + tag + ">" for tag in reversed(self.stack))
 
 
+def _svg_internal_ref(value):
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "ignore")
+    return unescape(value).strip().startswith("#")
+
+
 def validate_svg(data):
     if b"\x00" in data:
         raise FileAccessError("Embedded or external SVG resources are disabled.")
     markup = re.sub(rb"(?s)<!--.*?-->", b"", data)
     if (re.search(rb"(?i)<!", markup)
             or re.search(rb"(?i)<\?xml-stylesheet", markup)
-            or re.search(rb"(?i)<\s*(?:script|image|foreignObject|iframe|object|embed|audio|video|link)\b", markup)
+            or re.search(rb"(?i)<\s*(?:[\w.-]+:)?(?:script|image|foreignObject|iframe|object|embed|audio|video|link)\b", markup)
             or re.search(rb"(?i)<[^>]+\son[a-z]+\s*=", markup)
             or re.search(rb"(?i)@import|javascript:|vbscript:", markup)):
         raise FileAccessError("Embedded or external SVG resources are disabled.")
-    for match in re.finditer(rb"(?i)\b(?:xlink:)?href\s*=\s*(['\"])(.*?)\1", markup, re.S):
-        if not match.group(2).strip().startswith(b"#"):
+    for match in re.finditer(rb"(?i)\b(?:[\w.-]+:)?href\s*=\s*(['\"])(.*?)\1", markup, re.S):
+        if not _svg_internal_ref(match.group(2)):
             raise FileAccessError("Embedded or external SVG resources are disabled.")
     for match in re.finditer(rb"(?i)url\s*\(\s*(['\"]?)(.*?)\1\s*\)", markup, re.S):
-        if not match.group(2).strip().startswith(b"#"):
+        if not _svg_internal_ref(match.group(2)):
             raise FileAccessError("Embedded or external SVG resources are disabled.")
 
 
@@ -441,6 +453,8 @@ def _media_preview(data, ext, kind):
     if kind == "audio":
         import mutagen
         track = mutagen.File(io.BytesIO(data))
+        if track is None or getattr(track, "info", None) is None:
+            raise FileAccessError("Audio details unavailable for this format.")
         info = track.info
         return (f"{ext[1:].upper()} audio\n\nDuration    {info.length:.1f} seconds\n"
                 f"Sample rate {getattr(info, 'sample_rate', '?')} Hz\n"

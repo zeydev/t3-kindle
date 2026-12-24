@@ -1592,6 +1592,35 @@ def _disambiguate_link_labels(links):
             link["label"] = base + " · " + "/".join(segments[-depth:])
 
 
+def _attachment_mentioned(con, tid, name):
+    boundary = re.compile(r"(?<![A-Za-z0-9._-])" + re.escape(name)
+                          + r"(?![A-Za-z0-9._-])")
+    ext = os.path.splitext(name)[1]
+    for (payload_json,) in con.execute(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+            "WHERE thread_id=? AND type IN ('assistant_message','user_message')",
+            (tid,)):
+        if not payload_json:
+            continue
+        try:
+            payload = json.loads(payload_json)
+        except ValueError:
+            continue
+        text = payload.get("text")
+        if isinstance(text, str) and boundary.search(text):
+            return True
+        for attachment in (payload.get("attachments") or []):
+            if not isinstance(attachment, dict):
+                continue
+            candidates = {str(attachment.get("id") or ""),
+                          str(attachment.get("name") or "")}
+            if attachment.get("id") and ext:
+                candidates.add(str(attachment["id"]) + ext)
+            if any(os.path.basename(c) == name for c in candidates if c):
+                return True
+    return False
+
+
 def _summarize_item(typ, status, p):
     # Whitelist summary of one turn item for the e-ink thread view.
     # Returns None for items the desktop UI also hides (checkpoints).
@@ -3534,7 +3563,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_page("Error", f"<h1>Error</h1><div class='err'><pre>{esc(str(e)[:300])}</pre></div><a class='nav' href='/{TOKEN}/'>Thread list</a>", 500)
 
     def api_file(self, q):
-        from file_preview import preview, FileAccessError
+        from file_preview import preview, FileAccessError, normalize_request_path
         tid = (q.get("thread") or [""])[0]
         if not _valid_tid(tid):
             return self.send_json({"note": "Access denied."}, 400)
@@ -3553,43 +3582,13 @@ class H(BaseHTTPRequestHandler):
                         or "\\" in name):
                     return self.send_json({"note": "Access denied."}, 422)
                 path = os.path.join(attachments, name)
-            elif path.startswith("file:///"):
-                path = path[8:] if os.name == "nt" else path[7:]
+            else:
+                path = normalize_request_path(path)
             q = dict(q, path=[path])
             if os.path.normcase(os.path.dirname(path)) == os.path.normcase(attachments):
                 name = os.path.basename(path)
-                if not row or not name:
-                    return self.send_json({"note": "Access denied."}, 422)
-                boundary = (r"(?<![A-Za-z0-9._-])" + re.escape(name)
-                            + r"(?![A-Za-z0-9._-])")
-                mentioned = False
-                for (payload_json,) in con.execute(
-                        "SELECT payload_json FROM orchestration_v2_projection_turn_items "
-                        "WHERE thread_id=? AND type IN ('assistant_message','user_message')",
-                        (tid,)):
-                    if not payload_json:
-                        continue
-                    if re.search(boundary, payload_json):
-                        mentioned = True
-                        break
-                    try:
-                        payload = json.loads(payload_json)
-                    except ValueError:
-                        continue
-                    for attachment in (payload.get("attachments") or []):
-                        if not isinstance(attachment, dict):
-                            continue
-                        ext = os.path.splitext(name)[1]
-                        candidates = {str(attachment.get("id") or ""),
-                                      str(attachment.get("name") or "")}
-                        if attachment.get("id") and ext:
-                            candidates.add(str(attachment["id"]) + ext)
-                        if any(os.path.basename(c) == name for c in candidates if c):
-                            mentioned = True
-                            break
-                    if mentioned:
-                        break
-                if not mentioned:
+                if (not row or not name
+                        or not _attachment_mentioned(con, tid, name)):
                     return self.send_json({"note": "Access denied."}, 422)
                 row = (attachments, None)
         finally:
@@ -3606,6 +3605,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"note": str(exc)}, 422)
         except (OSError, ValueError, RuntimeError):
             return self.send_json({"note": "Cannot read this file."}, 422)
+        if result.get("links"):
+            _disambiguate_link_labels(result["links"])
         self.send_json(result)
 
     def do_POST(self):
