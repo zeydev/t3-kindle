@@ -53,6 +53,22 @@ with tempfile.TemporaryDirectory() as tmp:
     values.extend(("a", 4 + i, "user_message", "{}") for i in range(30))
     db.executemany("INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?,?)", values)
     db.commit()
+    # Naming a new chat can leave both the turn stream and its timestamps unchanged.
+    with sqlite3.connect(":memory:") as live_db:
+        live_db.executescript("""
+            CREATE TABLE orchestration_v2_projection_threads
+                (thread_id, title, updated_at, archived_at, deleted_at, payload_json);
+            INSERT INTO orchestration_v2_projection_threads VALUES ('new','New thread','same',NULL,NULL,'{}');
+            CREATE TABLE orchestration_v2_projection_turn_items (thread_id, ordinal, updated_at);
+            CREATE TABLE orchestration_v2_projection_runs (thread_id, ordinal, status);
+            CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id, status);
+        """)
+        initial = c._thread_live("new", live_db)
+        live_db.execute("UPDATE orchestration_v2_projection_threads SET title='Generated title'")
+        named = c._thread_live("new", live_db)
+        assert not initial["error"] and not named["error"]
+        assert named["version"] != initial["version"] and named["title"] == "Generated title"
+        assert c._thread_live("new", live_db)["version"] == named["version"]
     queue = c._queued_runs("a")
     assert [r["runId"] for r in queue] == ["r2", "r1"]
     assert queue[1]["fullText"] == msg and len(queue[1]["text"]) <= 203

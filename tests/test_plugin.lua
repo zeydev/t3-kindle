@@ -2509,6 +2509,46 @@ do
     Agent:showThread("timers", nil, "last", nil, true)
     check("Optimistic expiry uses send timestamp", #_G.__fixture.items == 1)
 
+    -- T3 names the chat while its first response is still streaming.
+    timers = {}
+    local placeholder = detail(2)
+    placeholder.thread.title, placeholder.thread.running = "New thread", true
+    placeholder.thread.liveActivity, placeholder.thread.liveActivityKind = "Starting", "tool"
+    Agent._sidebarData = {threads={{threadId="new", title="New thread"}}}
+    _G.__fixture = placeholder
+    assert(Agent:showThread("new", nil, "last", true))
+    UIManagerStub._window_stack = {{widget=Agent._lastThreadWidget}}
+    local named = detail(2)
+    named.thread.title, named.thread.running = "Generated title", true
+    named.thread.liveVersion, named.thread.liveActivity = "v2", "Reading"
+    _G.__fixture_fn = function(url)
+        if url:find("/new/live", 1, true) then
+            return {version="v2", title="Generated title", running=true, activityKind="tool", activity="Reading"}
+        end
+        if url:find("/api/sync", 1, true) then return {version="v2"} end
+        return named
+    end
+    tick(2)
+    check("Streaming activity cannot swallow the generated title",
+        row_test.has_text(Agent._lastThreadWidget, "Generated title"))
+    check("Back uses the generated title immediately", Agent._sidebarData.threads[1].title=="Generated title")
+    _G.__fixture_fn = nil
+    UIManagerStub._window_stack = {{widget=Agent._lastThreadWidget}}
+    Agent:_findButton(Agent._lastThreadWidget, "Back").callback()
+    Agent._sidebarData.threads[1].title = "Renamed from desktop"
+    assert(Agent:showThread("new"))
+    check("Cached reopen respects a newer sidebar name",
+        row_test.has_text(Agent._lastThreadWidget, "Renamed from desktop"))
+    timers = {}
+    _G.__fixture = detail(1)
+    assert(Agent:showThread("new", 1, nil, true))
+    UIManagerStub._window_stack = {{widget=Agent._lastThreadWidget}}
+    _G.__fixture = {version="v3", title="Named while reading"}
+    tick(2)
+    check("A rename updates older history without jumping to the tail",
+        Agent._threadDisplayKey=="new:1" and row_test.has_text(Agent._lastThreadWidget,"Named while reading")
+        and Agent._threadDataCache["new:last"].data.thread.title=="Named while reading")
+    UIManagerStub._window_stack = nil
     Agent._searchQuery = "Timers"
     _G.__fixture = { contentOk = false, threadIds = { "timers" } }
     Agent:showThreads(nil, true)

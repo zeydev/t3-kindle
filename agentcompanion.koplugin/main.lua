@@ -4371,7 +4371,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
                 end
             end
             hash_parts[#hash_parts + 1] = table.concat({
-                tostring(e.t.threadId or ""), trunc_cp(tostring(e.t.title or ""), 64),
+                tostring(e.t.threadId or ""), tostring(e.t.title or ""),
                 tostring(e.t.status or ""), tostring(e.t.sidebarState or ""), elapsed_hash, tostring(e.t.waitingOnTask or ""),
                 tostring(e.t.waitingForInput or ""), tostring(e.t.waitingKind or ""),
                 tostring(e.t.attention or ""), tostring(e.t.woke or ""), tostring(e.t.unread or ""),
@@ -7310,17 +7310,32 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
     -- the poll loop owns retry messaging.
     local cache_key = tid .. ":" .. tostring(page or "last")
     self._threadDataCache = self._threadDataCache or {}
+    -- Back paints the in-memory list before it fetches. A machine session
+    -- owns the cached turn pages, while its hub owns the sidebar rows.
+    local function sidebar_row()
+        local owner = self._ownerAgent or self
+        for _, row in ipairs(owner._sidebarData and owner._sidebarData.threads or {}) do
+            if row.threadId == tid and row._machineIndex == self._machineIndex then return row end
+        end
+    end
+    local function sync_title(title)
+        if type(title) ~= "string" or title == "" then return end
+        local row = sidebar_row()
+        if row and row.title ~= title then row.title = title end
+        local prefix = tid .. ":"
+        for key, entry in pairs(self._threadDataCache) do
+            if key:sub(1, #prefix) == prefix and entry.data and entry.data.thread then
+                entry.data.thread.title = title
+            end
+        end
+    end
     local visit_sent = false
     local function note_visit()
         if visit_sent then return end
         visit_sent = true
         -- Back can repaint from memory before the PC acknowledges the visit.
-        for _, row in ipairs(self._sidebarData and self._sidebarData.threads or {}) do
-            if row.threadId == tid then
-                row.unread, row.woke, row.attention = false, false, nil
-                break
-            end
-        end
+        local row = sidebar_row()
+        if row then row.unread, row.woke, row.attention = false, false, nil end
         local profile = self._storagePrefix
         UIManager:scheduleIn(0.6, function()
             if self._storagePrefix ~= profile then return end
@@ -8983,7 +8998,8 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
                 local changed_now = false
                 local cached = self._threadDataCache[cache_key]
                 local pending_send = cached and cached.data and cached.data._optimisticText
-                if version ~= self._threadLiveVersion or pending_send then
+                local renamed = type(live.title) == "string" and live.title ~= "" and live.title ~= title_text
+                if renamed or version ~= self._threadLiveVersion or pending_send then
                     changed_now = true
                     if subIdx >= #subpages and (not data.pages or (data.page or 1) >= data.pages) then
                         -- At the tail: refresh in place, but at most every
@@ -9003,7 +9019,9 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
                         local live_pending = num(live.pendingCount)
                         local live_kind = live.activityKind or ""
                         local live_text = tostring(live.activity or "")
-                        local priority_now = prev_running ~= live_running
+                        -- A title can arrive alongside activity of the same kind.
+                        -- Never consume that rename in the activity-only fast path.
+                        local priority_now = renamed or prev_running ~= live_running
                             or live_pending ~= prev_pending
                             or (live_kind ~= "" and live_kind ~= prev_kind)
                         -- Header-only liveness: if ONLY the activity
@@ -9080,10 +9098,17 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
                         return
                     end
                     self._threadLiveVersion = version
-                    -- Reading older history: never yank away. Flag it once.
-                    if not new_activity_shown then
-                        new_activity_shown = true
-                        meta_text = meta_text .. "\n" .. _("New activity - tap Reload")
+                    -- Keep the reader on the current page even when the name changes.
+                    if renamed then
+                        title_text = live.title
+                        th.title = title_text
+                        sync_title(title_text)
+                    end
+                    if not new_activity_shown or renamed then
+                        if not new_activity_shown then
+                            new_activity_shown = true
+                            meta_text = meta_text .. "\n" .. _("New activity - tap Reload")
+                        end
                         subpages = partition_descs()
                         local ok_na = pcall(render, subIdx)
                         if not ok_na then
@@ -9107,7 +9132,10 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
     end
     return ok_build
     end
-    local function render_data(data, brief)
+    local function render_data(data, brief, cached)
+        if not local_only and not cached and data and data.thread then
+            sync_title(data.thread.title)
+        end
         local shown = render_thread(data, brief)
         if shown and opening and not brief then note_visit() end
         return shown
@@ -9178,6 +9206,10 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
         -- strand the user; the Closed reference preserves identity for
         -- this check. Re-rendering costs ~440ms for zero pixels
         -- changed; just re-show the same widget and return.
+        local row = sidebar_row()
+        local renamed = row and row.title and row.title ~= "" and hit.data and hit.data.thread
+            and hit.data.thread.title ~= row.title
+        if renamed then sync_title(row.title) end
         local reuse_w = self._lastThreadWidgetClosed
         -- R19 QA: reuse only a widget still in the window stack. A
         -- widget closed by render() above is freed (its blitbuffers
@@ -9188,7 +9220,7 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
             self._lastThreadWidgetClosed = nil
             self._lastThreadWidgetClosedTid = nil
         end
-        if reuse_w and self._threadGeometry == layout_key() and self._threadFpTid == tid and self._threadDisplayKey == cache_key
+        if not renamed and reuse_w and self._threadGeometry == layout_key() and self._threadFpTid == tid and self._threadDisplayKey == cache_key
             and hit.data and hit.data.thread
             and hit.data.thread.liveVersion == self._threadLiveVersion
             and age_c < 120 then
@@ -9206,7 +9238,7 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
             return true
         end
         local cached_widget = nil
-        local ok_cached = render_data(hit.data)
+        local ok_cached = render_data(hit.data, false, true)
         if not (ok_cached and self._lastThreadWidget) then
             return ok_cached
         end

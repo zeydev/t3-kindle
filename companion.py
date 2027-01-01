@@ -2303,11 +2303,13 @@ def _thread_live(tid, _con=None, activity_timeout=2):
         con = _con or _ro(2)
         try:
             row = con.execute(
-                "SELECT updated_at, archived_at, deleted_at, json_extract(payload_json,'$.activeProviderThreadId') "
+                "SELECT updated_at, archived_at, deleted_at, json_extract(payload_json,'$.activeProviderThreadId'), "
+                "COALESCE(NULLIF(title,''), json_extract(payload_json,'$.title')) "
                 "FROM orchestration_v2_projection_threads WHERE thread_id=?", (tid,)).fetchone()
             if not row:
                 return out
             out["exists"] = True
+            out["title"] = row[4] or tid
             out["archived"] = row[1] is not None
             out["deleted"] = row[2] is not None
             upd = row[0] or ""
@@ -2369,7 +2371,8 @@ def _thread_live(tid, _con=None, activity_timeout=2):
     out["version"] = "|".join(str(x) for x in
                                (upd, lord, lupd, 1 if out["running"] else 0,
                                 pending, queued_n, out.get("runStatus"), out.get("waitingOnTask"), 1 if out["archived"] else 0,
-                                out["activityKind"], (out["activity"] or "")[:60]))
+                                out["activityKind"], (out["activity"] or "")[:60],
+                                hashlib.sha256(out["title"].encode("utf-8")).hexdigest()[:16]))
     return out
 
 def _search_list():
