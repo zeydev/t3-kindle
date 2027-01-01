@@ -1851,7 +1851,8 @@ def _thread_turn_items(tid, req_page, _con=None):
                 item = _summarize_memo(typ, status, payload_json)
                 if item:
                     # The memoized object may be shared by identical messages.
-                    items.append(dict(item, ordinal=ordinal) if typ == "user_message" else item)
+                    # Tool disclosures also need stable identities as the live tail moves.
+                    items.append(dict(item, ordinal=ordinal))
         finally:
             con.close() if _own_con else None
     except Exception as _seg_err:

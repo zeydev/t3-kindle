@@ -1731,7 +1731,7 @@ _G.__fixture = {
           startedAt = "2026-12-14T10:00:00", completedAt = "2026-12-14T10:00:48" },
         { kind = "file", title = "Edited main.lua", detail = "patch text",
           startedAt = "2026-12-14T10:00:50", completedAt = "2026-12-14T10:01:02" },
-        { kind = "subagent", title = "Subagent: explore", detail = "looking around",
+        { kind = "subagent", title = "Subagent: explore", detail = "looking around", childThreadId = "explore-id",
           startedAt = "2026-12-14T10:01:05", completedAt = "2026-12-14T10:01:20" },
         { kind = "assistant", text = "Bug fixed. See the patch." },
     },
@@ -1768,9 +1768,81 @@ end
 if worked_row41 and worked_row41.onTapSelect then
     worked_row41:onTapSelect()
 end
-check("T41 tapping worked header expands steps inline",
-    worked_row41 ~= nil and textbox_with("ran the tests") ~= nil
-    and textbox_with("42 passed") ~= nil)
+do
+    local function tap(since, label)
+        for _, row in ipairs(rows_since(since)) do
+            if row[1] and row[1].text and row[1].text:find(label, 1, true) then
+                row:onTapSelect()
+                return true
+            end
+        end
+    end
+    check("T41a opening work shows labels without output",
+        worked_row41 ~= nil and textbox_with("ran the tests", rec40) ~= nil
+        and textbox_with("42 passed", rec40) == nil and textbox_with("patch text", rec40) == nil)
+    local before = #records.classes
+    check("T41b opening a command shows only its output",
+        tap(rec40, "ran the tests") and textbox_with("42 passed", before) ~= nil
+        and textbox_with("patch text", before) == nil)
+    local opened = #records.classes
+    check("T41c closing a command keeps its group open",
+        tap(before, "ran the tests") and textbox_with("ran the tests", opened) ~= nil
+        and textbox_with("42 passed", opened) == nil)
+
+    local child = row_test.find_row(rows_since(opened), "Subagent: explore")
+    before = #records.classes
+    if child then child:onHoldSelect() end
+    check("T41 child summary is available on hold", textbox_with("looking around", before) ~= nil)
+    local show, target = Agent.showThread, nil
+    Agent.showThread = function(_, tid) target = tid end
+    child = row_test.find_row(rows_since(before), "Subagent: explore")
+    if child then child:onTapSelect() end
+    Agent.showThread = show
+    check("T41 tapping a subagent still opens its thread", target == "explore-id")
+
+    local fixture = { thread = { threadId = "fail", status = "completed", title = "Failure" },
+        page = 1, pages = 1, items = {
+            { kind = "command", title = "first test (exit 1)", detail = "failure log", runId = "r", ordinal = 5 },
+            { kind = "todo", title = "Retry" },
+            { kind = "tool", title = "second test", detail = "retry log", runId = "r" },
+            { kind = "assistant", text = "Finished retrying." },
+        } }
+    before = #records.classes
+    Agent:showThread("fail", 1, 1, true, false, fixture)
+    check("T41d failures stay visible without dumping output",
+        textbox_with("1 failed", before) ~= nil and textbox_with("failure log", before) == nil
+        and textbox_with("Finished retrying.", before) ~= nil)
+    opened = #records.classes
+    check("T41e separate groups in the same run open independently",
+        tap(before, "Worked") and textbox_with("first test", opened) ~= nil
+        and textbox_with("second test", opened) == nil and textbox_with("failure log", opened) == nil)
+    before = #records.classes
+    check("T41f failed output remains accessible",
+        tap(opened, "first test") and textbox_with("failure log", before) ~= nil)
+    table.insert(fixture.items, 1, { kind = "command", title = "earlier test", detail = "other log",
+        runId = "r", ordinal = 4 })
+    before = #records.classes
+    Agent:showThread("fail", 1, 1, true, false, fixture)
+    check("T41g refreshed work keeps the selected command open",
+        textbox_with("failure log", before) ~= nil and textbox_with("other log", before) == nil)
+    fixture.items = {
+        { kind = "command", title = "npm run build\n--verbose", detail = string.rep("compiled\n", 100),
+          runId = "long" },
+        { kind = "assistant", text = "The build succeeded." },
+    }
+    before = #records.classes
+    Agent:showThread("fail", 1, 1, true, false, fixture)
+    opened = #records.classes
+    tap(before, "Worked")
+    local label = textbox_with("Ran npm run build --verbose", opened)
+    check("T41h multiline commands use one width-limited row and leave the answer visible",
+        label and label._class_name == "TextWidget" and label.max_width
+        and textbox_with("compiled", opened) == nil and textbox_with("The build succeeded.", opened) ~= nil)
+    before = #records.classes
+    check("T41i tapping the label restores the multiline command and output",
+        tap(opened, "npm run build") and textbox_with("npm run build\n--verbose", before) ~= nil
+        and textbox_with("compiled", before) ~= nil)
+end
 
 -- T42: effort can change for non-Codex providers, model kept.
 _G.__fixture = {
@@ -1856,7 +1928,7 @@ suite_after45 = false
 now_row_after45 = false
 for i45 = tap45 + 1, #records.classes do
     o45 = records.classes[i45]
-    if o45._class_name == "TextBoxWidget" and type(o45.text) == "string" then
+    if (o45._class_name == "TextBoxWidget" or o45._class_name == "TextWidget") and type(o45.text) == "string" then
         if o45.text:find("> ran the suite", 1, true) then
             now_row_after45 = true
         elseif o45.text:find("ran the suite", 1, true) then
@@ -1868,6 +1940,18 @@ end
 -- "> now" row gone. T45c folds it back via a second header tap.
 check("T45b tapping live worked header expands it",
     wrow45 ~= nil and suite_after45 == true and now_row_after45 == false)
+
+do
+    local before = #records.classes
+    for _, row in ipairs(rows_since(tap45)) do
+        if row[1] and row[1].text and row[1].text:find("Working for", 1, true) then
+            row:onTapSelect()
+            break
+        end
+    end
+    check("T45c collapsing live work restores only the current activity",
+        textbox_with("> ran the suite", before) ~= nil and textbox_with("ok output", before) == nil)
+end
 
 -- T46: sidebar shows running subagents only, never the historical total.
 do

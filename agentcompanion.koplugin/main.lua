@@ -1403,7 +1403,7 @@ end
 -- Flatten companion items/messages into renderable bubble/detail chunks.
 -- Runs of detail items (commands, tools, file edits, thinking,
 -- subagents) collapse into one tappable "Worked for Xs" header like
--- T3; expanding it inserts the step details inline. User prompts,
+-- T3; expanding it lists steps. Tap a step for output. User prompts,
 -- answers, questions, errors and plan (todo) rows stay visible.
 local WORKED_KINDS = { command = true, tool = true, file = true, subagent = true }
 
@@ -1468,6 +1468,7 @@ local function build_descriptors(data, expanded)
         add_to(descs, kind, text, max_chars)
     end
     local run_counter = 0
+    local group_counts = {}
     local function item_failed(it0)
         if it0.status == "failed" or it0.status == "error" then
             return true
@@ -1485,7 +1486,7 @@ local function build_descriptors(data, expanded)
             return
         end
         run_counter = run_counter + 1
-        local failed_items = {}
+        local failures = 0
         local subs = 0
         local t0, t1 = nil, nil
         local wid = nil
@@ -1510,16 +1511,17 @@ local function build_descriptors(data, expanded)
                 subs = subs + 1
             end
             if item_failed(it0) then
-                failed_items[#failed_items + 1] = it0
+                failures = failures + 1
             end
         end
-        -- Stable fold id so a manual expand/collapse survives
-        -- live-tail rebuilds: runId (thread-scoped) preferred, else
-        -- the first step's start time over ALL items (a step failing
-        -- later must not orphan the persisted state).
+        -- A plan, question or error can split one run into multiple groups.
+        -- Keep their disclosure states independent across live rebuilds.
         if not wid then
-            wid = first_start or ("run" .. run_counter)
+            wid = tostring((data.thread and data.thread.threadId) or "") .. ":"
+                .. tostring(data.page or 1) .. ":" .. (first_start or ("run" .. run_counter))
         end
+        group_counts[wid] = (group_counts[wid] or 0) + 1
+        wid = wid .. ":group:" .. group_counts[wid]
         if mode == "live" then
             -- Keep "Working for Xs" ticking past the last completed
             -- step; the 1h guard keeps stale fixture/old timestamps
@@ -1531,58 +1533,7 @@ local function build_descriptors(data, expanded)
                 t1 = math.max(t1, now)
             end
         end
-        -- Decide expansion BEFORE building step strings: collapsed
-        -- runs never read their steps (failed steps break out below
-        -- and rebuild themselves), so sanitizing/splitting every
-        -- step of every collapsed run was pure waste on each build.
-        -- Live runs stay COLLAPSED like T3 (user feedback 2026-12-17:
-        -- auto-expanding printed every command line in full and
-        -- flooded the screen; T3 shows "Running: ..." collapsed until
-        -- tapped). Liveness is shown by the one-line "now" row below.
-        local eff_expanded
-        if expanded[wid] ~= nil then
-            -- Stored preference wins (manual tap state persists across
-            -- rebuilds). NOTE: a stored `false` (manually collapsed) is
-            -- a real preference, distinct from "no preference": tests
-            -- that collapse a fold then reopen must not treat the
-            -- stored false as "toggle me on" on the next build.
-            eff_expanded = expanded[wid] and true or false
-        else
-            eff_expanded = false
-        end
-        -- "Now" row for a collapsed live run: the latest step's title,
-        -- truncated to ~90 chars so a long command never floods the
-        -- page. Tappable (same target as the header) to expand.
-        local now_desc = nil
-        if mode == "live" and not eff_expanded and #run_items > 0 then
-            local last_it = run_items[#run_items]
-            local nt0 = tostring(last_it.title or "")
-            if #nt0 > 90 then
-                nt0 = nt0:sub(1, 90) .. "..."
-            end
-            if nt0 ~= "" then
-                now_desc = { kind = "now", text = nt0, wid = wid }
-            end
-        end
-        local steps = {}
-        if eff_expanded then
-            for _, it0 in ipairs(run_items) do
-                local text = it0.title or ""
-                if it0.detail and it0.detail ~= "" then
-                    text = text .. "\n" .. it0.detail
-                end
-                if it0.status then
-                    text = text .. " [" .. it0.status .. "]"
-                end
-                local before_n = #steps
-                add_to(steps, it0.kind or "tool", text, 550)
-                if it0.childThreadId then
-                    for si2 = before_n + 1, #steps do
-                        steps[si2].childThreadId = it0.childThreadId
-                    end
-                end
-            end
-        end
+        local eff_expanded = expanded[wid] == true
         local dur_txt = fmt_worked_dur((t0 and t1 and t1 > t0) and (t1 - t0) or nil)
         local title
         if mode == "live" then
@@ -1595,37 +1546,49 @@ local function build_descriptors(data, expanded)
             title = _("Worked")
         end
         title = title .. " · " .. #run_items .. ((#run_items == 1) and _(" step") or _(" steps"))
+        if failures > 0 then
+            title = title .. " · " .. failures .. _(" failed")
+        end
         if subs > 0 then
             title = title .. " · " .. subs .. ((subs == 1) and _(" subagent") or _(" subagents"))
         end
         title = title .. (eff_expanded and " v" or " >")
         descs[#descs + 1] = { kind = "worked", wid = wid, title = title,
-                              steps = steps, expanded_effective = eff_expanded }
-        if now_desc then
-            descs[#descs + 1] = now_desc
-        end
-        if eff_expanded then
-            for _, sd in ipairs(steps) do
-                descs[#descs + 1] = sd
+                              expanded_effective = eff_expanded }
+        if not eff_expanded then
+            if mode == "live" then
+                local latest = sanitize_text(run_items[#run_items].title or "")
+                if latest ~= "" then
+                    descs[#descs + 1] = { kind = "now", text = latest, parent = wid }
+                end
             end
-        else
-            -- Collapsed: failed steps break out and stay visible (T3
-            -- keeps failures visible). Expanded: they are already in
-            -- the steps in their original positions, no duplicates.
-            for _, fit2 in ipairs(failed_items) do
-                local ftext = fit2.title or ""
-                if fit2.detail and fit2.detail ~= "" then
-                    ftext = ftext .. "\n" .. fit2.detail
-                end
-                if fit2.status then
-                    ftext = ftext .. " [" .. fit2.status .. "]"
-                end
-                local before_f = #descs
-                add_to(descs, "error", ftext, 550)
-                if fit2.childThreadId then
-                    for si3 = before_f + 1, #descs do
-                        descs[si3].childThreadId = fit2.childThreadId
-                    end
+            return
+        end
+        for index, item in ipairs(run_items) do
+            -- Older companions and CLI snapshots only have position within the group.
+            local key = wid .. (item.ordinal and (":ordinal:" .. item.ordinal) or (":step:" .. index))
+            local open = expanded[key] == true
+            local label = item.title or ""
+            if item_failed(item) then
+                label = _("Failed") .. " · " .. label
+            elseif item.status == "running" then
+                label = _("Running") .. " · " .. label
+            elseif item.status then
+                label = item.status .. " · " .. label
+            elseif item.kind == "command" then
+                label = _("Ran") .. " " .. label
+            end
+            local row = { kind = item.kind, text = sanitize_text(label), first = true,
+                          wid = key, expanded_effective = open,
+                          childThreadId = item.childThreadId }
+            descs[#descs + 1] = row
+            if open then
+                -- Preserve the full command (including line breaks) on disclosure.
+                if item.detail and item.detail ~= "" then label = label .. "\n" .. item.detail end
+                local chunks = split_chunks(sanitize_text(label), 550, 12)
+                row.text = chunks[1] or row.text
+                for i = 2, #chunks do
+                    descs[#descs + 1] = { kind = item.kind, text = chunks[i], first = false }
                 end
             end
         end
@@ -1870,7 +1833,9 @@ local BLOCK_GEO = {
 }
 
 local function desc_height(d, content_w)
-    if d.kind == "worked" then
+    if d.kind == "now" or (d.wid and not d.expanded_effective and d.kind ~= "worked") then
+        return 46
+    elseif d.kind == "worked" then
         return 40
     elseif d.kind == "user" then
         local bw = bubble_width_for(d.text, content_w or 1212)
@@ -7435,13 +7400,12 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
         end
         if d.kind == "worked" then
             return "w|" .. content_w .. "|" .. (d.title or ""), false
-        elseif d.kind == "now" then
-            return "n|" .. content_w .. "|" .. text, false
+        elseif d.kind == "now" or d.wid then
+            return "step|" .. d.kind .. "|" .. tostring(d.expanded_effective) .. "|"
+                .. content_w .. "|" .. text, false
         elseif d.kind == "approval" or d.kind == "question" then
             local pend = d.requestId and pending_by_id[tostring(d.requestId)]
             return (pend and "aqP|" or "aqN|") .. d.kind .. "|" .. content_w .. "|" .. text, pend or false
-        elseif d.childThreadId then
-            return "ch|" .. d.kind .. "|" .. content_w .. "|" .. text, true
         elseif d.kind == "user" then
             return "u|" .. content_w .. "|" .. text, false
         elseif d.kind == "assistant" then
@@ -7491,31 +7455,26 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
                 title_w,
             }
         end
-        if d.kind == "now" then
-            -- Live "now" line under a collapsed Working fold: latest
-            -- step, truncated. Same tap target as the header (expand).
-            local now_w = tb("> " .. tostring(d.text or ""), 15, content_w)
-            local nkey = mh_key(d)
-            local nh = nkey and _mh_get(nkey) or 42
-            if not (nkey and _mh_get(nkey)) then
-                pcall(function()
-                    local szn = now_w:getSize()
-                    if szn and szn.h and szn.h > nh then
-                        nh = szn.h
-                    end
-                end)
-                if nkey then
-                    _mh_put(nkey, nh)
-                end
-            end
+        if d.kind == "now" or d.wid then
+            local live = d.kind == "now"
+            local prefix = d.expanded_effective and "v " or "> "
+            local body = d.expanded_effective and tb(prefix .. d.text, 14, content_w)
+                or single_line(prefix .. d.text, live and 15 or 14, content_w)
+            local height = math.max(42, measured_h(body, 42))
+            local key = mh_key(d)
+            if key then _mh_put(key, height) end
             return SidebarRow:new{
-                dimen = Geom:new{ x = 0, y = 0, w = content_w, h = nh },
+                dimen = Geom:new{ x = 0, y = 0, w = content_w, h = height },
                 onTap = function()
-                    if toggle_worked then
-                        toggle_worked(d.wid)
+                    if d.childThreadId then
+                        self:showThread(tostring(d.childThreadId))
+                    else
+                        toggle_worked(d.parent or d.wid)
                     end
                 end,
-                now_w,
+                -- A tap still opens the child thread. Hold for its local summary.
+                onHold = d.childThreadId and function() toggle_worked(d.wid) end or nil,
+                body,
             }
         end
         if d.kind == "approval" or d.kind == "question" then
@@ -7538,21 +7497,6 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
                 }
             end
             return body
-        end
-        if d.childThreadId then
-            local chkey = mh_key(d)
-            local chh = chkey and _mh_get(chkey)
-            if not chh then
-                chh = math.max(42, desc_height(d, content_w))
-                if chkey then _mh_put(chkey, chh) end
-            end
-            return SidebarRow:new{
-                dimen = Geom:new{ x = 0, y = 0, w = content_w, h = chh },
-                onTap = function()
-                    self:showThread(tostring(d.childThreadId))
-                end,
-                tb((d.kind == "error" and "! " or "* ") .. d.text, 14, content_w),
-            }
         end
         if d.kind == "user" then
             local bubble_w = bubble_width_for(d.text, content_w)
