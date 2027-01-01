@@ -816,6 +816,20 @@ def _sidebar_outcome(thread):
     return "failed" if status == "error" else status
 
 
+def _thread_group(value):
+    if not isinstance(value, dict):
+        return None
+    gid, name = value.get("id"), value.get("name")
+    if not isinstance(gid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", gid):
+        return None
+    if not isinstance(name, str) or not name.strip() or len(name) > 80 or re.search(r"[\x00-\x1f\x7f-\x9f]", name):
+        return None
+    group = {"id": gid, "name": name.strip()}
+    if isinstance(value.get("icon"), dict):
+        group["icon"] = value["icon"]
+    return group
+
+
 def derive_section(t, now=None):
     # Kindle keeps background waits alongside ongoing runs.
     # snoozed > settled > pinned > working > active, with T3's
@@ -832,6 +846,8 @@ def derive_section(t, now=None):
         return "settled"
     if t.get("pinned"):
         return "pinned"
+    if t.get("group"):
+        return "active"
     # A provider can finish its own run while an awaited task is still active.
     if not t.get("waitingForInput") and (t.get("waitingOnTask") or t.get("status") == "running"):
         return "working"
@@ -926,6 +942,7 @@ def _db_thread_records():
                     "providerInstanceId": inst_id or p.get("providerInstanceId") or "",
                     "model": ms.get("model") or "",
                     "status": status,
+                    "group": _thread_group(p.get("group")),
                     "workingSince": active.get(thread_id, ""),
                     "sidebarState": _sidebar_state(con, thread_id, p, active_states.get(thread_id, status)),
                     "parentThreadId": lineage.get("parentThreadId") or "",
@@ -1895,7 +1912,8 @@ def _db_thread_header(tid, _con=None, _run_status=None):
     lineage = p.get("lineage") if isinstance(p.get("lineage"), dict) else {}
     settled = _settled_of(p)
     snoozed_until = p.get("snoozedUntil") or ""
-    return {"title": row[0] or p.get("title") or tid,
+    return {"group": _thread_group(p.get("group")),
+            "title": row[0] or p.get("title") or tid,
             "status": _STATUS_MAP.get((lrow or [""])[0] or "", "completed"),
             "model": ms.get("model") or "",
             "providerInstanceId": row[2] or p.get("providerInstanceId") or "",
@@ -3313,7 +3331,7 @@ def _sync_version(seq, refresh=None):
             parts.append("|".join(str(t.get(k) or "") for k in (
                 "threadId", "title", "status", "waitingForInput", "waitingKind", "waitingOnTask", "sidebarState",
                 "attention", "woke", "unread", "runningChildCount", "projectName",
-                "projectInitials", "snoozedUntil", "section",
+                "projectInitials", "snoozedUntil", "section", "group",
                 # R19 QA: model/provider label changes and settle/pin
                 # toggles must move the version — they are rendered
                 # (row label, hold/swipe menu direction) and were
@@ -3792,7 +3810,7 @@ class H(BaseHTTPRequestHandler):
                     action = (form.get("action") or "").strip()
                     extra = {k: (form.get(k) or "") for k in
                              ("title", "mode", "runId", "targetRunId",
-                              "beforeRunId", "enabled", "text")}
+                              "beforeRunId", "enabled", "text", "group", "expectedGroup")}
                     ok_action, note = self.thread_action(
                         tid, action, (form.get("snoozeUntil") or "").strip(), extra)
                     if action in ("visit", "mark_unread"):
@@ -3912,6 +3930,18 @@ class H(BaseHTTPRequestHandler):
                 return False, f"Bad snoozeUntil: {snooze_until[:60]}"
             commands["snooze"] = ("thread.snooze",
                                   {"threadId": tid, "snoozedUntil": snooze_until})
+        elif action == "group":
+            try:
+                target = json.loads(extra.get("group", ""))
+                expected = json.loads(extra.get("expectedGroup", ""))
+            except (ValueError, TypeError):
+                return False, "Invalid group data."
+            if isinstance(target, dict) and "id" not in target:
+                target["id"] = str(uuid.uuid4())
+            if any(g is not None and not _thread_group(g) for g in (target, expected)):
+                return False, "Invalid group ID or name (1 to 80 characters)."
+            commands[action] = ("thread.group.set", {"threadId": tid,
+                                "group": _thread_group(target), "expectedGroup": _thread_group(expected)})
         elif action == "rename":
             title = (extra.get("title") or "").strip()[:256]
             if not title:
@@ -4138,10 +4168,12 @@ class H(BaseHTTPRequestHandler):
             unread_flag = outcome == "completed"
             # Slim wire record: fields the plugin never reads from the
             # sidebar list were dropped (runtime/interaction modes,
-            # projectId/icon fields, updatedAt, parentThreadId,
+            # ungrouped projectId/icon fields, updatedAt, parentThreadId,
             # childCount, itemCount, activity/activityKind,
             # pendingBackgroundTasks) — ~110KiB across the list.
             out.append({"threadId": _tid,
+                        "group": _thread_group(t.get("group")),
+                        "projectId": pid if t.get("group") else "",
                         "attention": attention,
                         **({"sidebarState": t["sidebarState"]} if t.get("sidebarState") else {}),
                         "workingSince": t.get("workingSince") or "",
@@ -4567,7 +4599,7 @@ class H(BaseHTTPRequestHandler):
         effort = next((d for d in selected.get("optionDescriptors", [])
                        if d["id"] == selected.get("effortOption")), None)
         return self.send_json({
-            "thread": {"threadId": tid, "title": th.get("title") or tid, "status": th.get("status") or "",
+            "thread": {"threadId": tid, "group": _thread_group(th.get("group")), "title": th.get("title") or tid, "status": th.get("status") or "",
                        "model": th.get("model") or "",
                        "modelLabel": _model_pretty_name(th.get("model") or ""),
                        "providerInstanceId": inst_id,

@@ -1965,7 +1965,9 @@ function SidebarRow:init()
 end
 
 function SidebarRow:onTapSelect(arg, ges)
-    if self.onTap then
+    if self.actionWidth and ges and ges.pos and ges.pos.x >= self.dimen.x + self.dimen.w - self.actionWidth then
+        self.onHold()
+    elseif self.onTap then
         self.onTap()
     end
     return true
@@ -2054,6 +2056,7 @@ function AgentCompanion:_loadConnection(connection)
     end
     local prefix = storage_prefix(identity)
     if self._storagePrefix and self._storagePrefix ~= prefix then
+        self._groupToggles = nil
         self._sidebarData, self._sidebarHash, self._sidebarEntries = nil, nil, nil
         self._modelsCache, self._usageDataCache, self._threadDataCache = nil, nil, nil
         self._usageDiskTried, self._sidebarDiskTried = nil, nil
@@ -3317,6 +3320,144 @@ end
 
 -- Row actions (hold a chat row): Pin/Unpin, Settle/Unsettle, Snooze presets
 -- or Wake now. Mirrors the T3 sidebar row context actions.
+local function groupBody(target, expected)
+    return "action=group&group=" .. form_encode(target and json.encode(target) or "null")
+        .. "&expectedGroup=" .. form_encode(expected and json.encode(expected) or "null")
+end
+
+local function groupNameDialog(group, submit)
+    local dialog
+    local function save()
+        local name = dialog_text_of(dialog):match("^%s*(.-)%s*$")
+        if name == "" or trunc_cp(name, 80) ~= name then
+            return show_error(_("Enter a group name of 1 to 80 characters."))
+        end
+        UIManager:close(dialog, "full")
+        submit({ id = group and group.id, name = name, icon = group and group.icon })
+    end
+    dialog = MultiInputDialog:new{
+        title = group and _("Edit group") or _("New group"),
+        fields = { { text = group and group.name or "", label = _("Group name") } },
+        buttons = { {
+            { text = _("Cancel"), callback = function() UIManager:close(dialog, "full") end },
+            { text = _("Save"), callback = save },
+        } },
+        enter_callback = save,
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+local function groupMenu(title, items)
+    local menu
+    for _, item in ipairs(items) do
+        local run = item.callback
+        item.callback = function()
+            UIManager:close(menu, "full")
+            if run then run() end
+        end
+    end
+    menu = Menu:new{ title = title, item_table = items,
+        width = Screen:getWidth(), height = Screen:getHeight() }
+    UIManager:show(menu, "full")
+end
+
+function AgentCompanion:showGroupActions(e)
+    local g, all, pins = e.group, {}, {}
+    if self._groupIcons[g.id] then
+        g = { id = g.id, name = g.name, icon = self._groupIcons[g.id] }
+    end
+    for _, t in ipairs(self._sidebarData.threads) do
+        if t.group and t.group.id == g.id then
+            all[#all + 1] = t
+            if t.pinned then pins[#pins + 1] = t end
+        end
+    end
+    local function apply(rows, body, target)
+        local loading = InfoMessage:new{ text = _("Working...") }
+        UIManager:show(loading)
+        local done, failure = 0, nil
+        for _, t in ipairs(rows) do
+            local session = self
+            if t._machineIndex then session = self:_machineSession(t._machineIndex) end
+            if not session then failure = _("Machine unavailable") break end
+            local resp, err = session:fetchJson("POST", "/api/t/" .. t.threadId .. "/action",
+                body or groupBody(target, t.group), 60)
+            if not resp or not resp.ok then
+                failure = (resp and resp.note) or err or _("Action failed")
+                break
+            end
+            done = done + 1
+        end
+        UIManager:close(loading)
+        self:showThreads()
+        if failure then show_error(done .. "/" .. #rows .. " updated. " .. tostring(failure)) end
+    end
+    local items, destinations, seen = {}, {}, {}
+    for _, t in ipairs(all) do
+        local pid, index = t.projectId, t._machineIndex
+        local key = tostring(index) .. ":" .. tostring(pid)
+        if pid and not seen[key] then
+            seen[key] = true
+            local label = (t.projectName or pid) .. (t._machineName and (" / " .. t._machineName) or "")
+            destinations[#destinations + 1] = { text = label, callback = function()
+                local session = self
+                if index then session = self:_machineSession(index) end
+                if not session then return show_error(_("Machine unavailable")) end
+                session._machineChoiceForNew = true
+                session:newThreadFlow(g, pid)
+            end }
+        end
+    end
+    if #destinations > 0 then
+        items[1] = { text = _("New thread in group"), callback = function()
+            if #destinations == 1 then return destinations[1].callback() end
+            groupMenu(_("New thread in group"), destinations)
+        end }
+    end
+    local function action(label, body, rows, confirm)
+        local function run() apply(rows or e.members, body) end
+        items[#items + 1] = { text = label, callback = function()
+            if not confirm then return run() end
+            groupMenu(label .. " (" .. #rows .. ")?", {
+                { text = label, callback = run }, { text = _("Cancel") },
+            })
+        end }
+    end
+    if e.section == "pinned" then
+        action(_("Unpin group"), "action=unpin", pins, true)
+    elseif e.section == "active" then
+        action(_("Pin group"), "action=pin")
+    end
+    if e.section == "settled" then
+        action(_("Reopen group"), "action=unsettle")
+    else
+        action(_("Settle group"), "action=settle")
+    end
+    if e.section == "snoozed" then
+        action(_("Wake group"), "action=wake")
+    else
+        items[#items + 1] = { text = _("Snooze group"), callback = function()
+            local choices = {}
+            for _, option in ipairs({
+                { _("1 hour"), iso_after(3600) }, { _("Tonight"), iso_today_at(22) },
+                { _("Tomorrow"), iso_today_at(9) }, { _("Indefinitely"), "9999-12-31T23:59:59Z" },
+            }) do
+                local until_at = option[2]
+                choices[#choices + 1] = { text = option[1], callback = function()
+                    apply(e.members, "action=snooze&snoozeUntil=" .. form_encode(until_at))
+                end }
+            end
+            groupMenu(_("Snooze group"), choices)
+        end }
+    end
+    items[#items + 1] = { text = _("Edit group"), callback = function()
+        groupNameDialog(g, function(target) apply(all, nil, target) end)
+    end }
+    action(_("Ungroup threads"), nil, all, true)
+    groupMenu(g.name, items)
+end
+
 function AgentCompanion:showThreadActions(t, after_fn)
     local tid = t.threadId or t.id or ""
     local items = {}
@@ -3391,6 +3532,31 @@ function AgentCompanion:showThreadActions(t, after_fn)
         act_item(_("Snooze until tonight"), "snooze", "&snoozeUntil=" .. form_encode(iso_today_at(22)))
         act_item(_("Snooze until tomorrow"), "snooze", "&snoozeUntil=" .. form_encode(iso_today_at(9)))
         act_item(_("Snooze indefinitely"), "snooze", "&snoozeUntil=" .. form_encode("9999-12-31T23:59:59Z"))
+    end
+    if not t.parentThreadId or t.parentThreadId == "" then
+        local group_label = t.group and _("Move to group") or _("Add to group")
+        items[#items + 1] = { text = group_label, callback = function()
+            UIManager:close(menu, "full")
+            local function join(g) do_post(groupBody(g, t.group)) end
+            local choices, seen = {}, {}
+            local data = (self._ownerAgent or self)._sidebarData
+            for _, row in ipairs(data and data.threads or {}) do
+                local g = row.group
+                if g and not seen[g.id] and (not t.group or g.id ~= t.group.id) then
+                    seen[g.id] = true
+                    choices[#choices + 1] = { text = g.name, callback = function() join(g) end }
+                end
+            end
+            if #choices == 0 then return groupNameDialog(nil, join) end
+            choices[#choices + 1] = { text = _("New group..."), callback = function() groupNameDialog(nil, join) end }
+            groupMenu(group_label, choices)
+        end }
+        if t.group then
+            items[#items + 1] = { text = _("Remove from group"), callback = function()
+                UIManager:close(menu, "full")
+                do_post(groupBody(nil, t.group))
+            end }
+        end
     end
     act_item(_("Archive"), "archive")
     items[#items + 1] = {
@@ -3594,6 +3760,69 @@ function AgentCompanion:showSearchInput()
     dialog:onShowKeyboard()
 end
 
+-- A group spans machines by ID. Snoozed and Settled have separate,
+-- initially closed outlines. Pinned and Active share their toggle.
+local function groupStatus(members)
+    local best, label = 99, nil
+    for _, t in ipairs(members) do
+        local rank, text
+        if t.waitingKind == "user_input" then rank, text = 1, _("Needs input")
+        elseif t.waitingForInput then rank, text = 2, _("Approval")
+        elseif t.sidebarState == "request" then rank, text = 3, _("Request")
+        elseif t.sidebarState == "limited" then rank, text = 3, _("Limited")
+        elseif t.attention == "failed" then rank, text = 4, _("Failed")
+        elseif t.waitingOnTask then rank, text = 6, _("Waiting")
+        elseif t.status == "running" then rank, text = 5, _("Working")
+        elseif t.unread then rank, text = 7, _("Unread") end
+        if rank and rank < best then best, label = rank, text end
+    end
+    return label
+end
+
+local function appendGroups(self, entries, list, section, searching, totals)
+    local groups, blocks, singles = {}, {}, {}
+    local groupsFirst = section == "active" or section == "snoozed"
+    for _, t in ipairs(list) do
+        local g = t.group
+        if g then
+            if not groups[g.id] then
+                local aside = section == "settled" or section == "snoozed"
+                local key = (aside and section .. ":" or "") .. g.id
+                local toggled = self._groupToggles[key] == true
+                local collapsed = aside ~= toggled
+                if searching then
+                    self._searchGroupToggles = self._searchGroupToggles or {}
+                    collapsed = self._searchGroupToggles[key] == true
+                end
+                groups[g.id] = { kind = "group", group = g, section = section,
+                    key = key, members = {}, collapsed = collapsed }
+                blocks[#blocks + 1] = groups[g.id]
+            end
+            local members = groups[g.id].members
+            members[#members + 1] = t
+        else
+            local dest = groupsFirst and singles or blocks
+            dest[#dest + 1] = { kind = "thread", t = t }
+        end
+    end
+    for _, e in ipairs(blocks) do
+        entries[#entries + 1] = e
+        if e.group then
+            local icon = self._groupIcons[e.group.id]
+            local mark = icon and (icon.text or icon.emoji or icon.name)
+            e.label = (mark and (tostring(mark) .. "  ") or "") .. e.group.name
+            local partial = totals and totals[e.group.id] > #e.members
+            e.badge = (e.collapsed and groupStatus(e.members)) or (tostring(#e.members) .. (partial and "+" or ""))
+            if not e.collapsed then
+                for _, t in ipairs(e.members) do
+                    entries[#entries + 1] = { kind = "thread", t = t }
+                end
+            end
+        end
+    end
+    for _, e in ipairs(singles) do entries[#entries + 1] = e end
+end
+
 function AgentCompanion:showThreads(auto, local_render, paint_first)
     if self._ownerAgent then
         return self._ownerAgent:showThreads(auto, local_render, paint_first)
@@ -3793,6 +4022,24 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
     if data.archived ~= nil and type(data.archived) ~= "table" then
         data.archived = {}
     end
+    if not self._groupToggles then
+        self._groupToggles = {}
+        local file = io.open(self._settingsDir .. self._storagePrefix .. "group-toggles.txt", "r")
+        if file then
+            for key in file:lines() do self._groupToggles[key] = true end
+            file:close()
+        end
+    end
+    if not searching then self._searchGroupToggles = nil end
+    self._groupIcons = {}
+    for _, t in ipairs(thread_list) do
+        local g = t.group
+        if type(g) ~= "table" or type(g.id) ~= "string" or type(g.name) ~= "string" then
+            t.group = nil
+        elseif type(g.icon) == "table" and not self._groupIcons[g.id] then
+            self._groupIcons[g.id] = g.icon
+        end
+    end
     if is_hub and self._machineFilter then
         local only = {}
         for _, t in ipairs(thread_list) do
@@ -3850,7 +4097,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
                 }, " "):lower()
                 hit = hay:find(qlower, 1, true) ~= nil
             end
-            if hit then
+            if hit or (t.group and t.group.name:lower():find(qlower, 1, true)) then
                 filtered[#filtered + 1] = t
             end
         end
@@ -3863,8 +4110,16 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
     -- to collapse/expand; SETTLED starts collapsed (T3 default).
     local pinned, active, working, snoozed, settled, archived_b = {}, {}, {}, {}, {}, {}
     local buckets = { pinned = pinned, active = active, working = working, snoozed = snoozed, settled = settled, archived = archived_b }
+    local pinnedGroups = {}
+    for _, t in ipairs(thread_list) do
+        if t.group and t.section == "pinned" then pinnedGroups[t.group.id] = true end
+    end
+    local promoted = {}
     for bi, t in ipairs(thread_list) do
         local bucket = buckets[t.section or "active"] or active
+        if t.group and (bucket == active or bucket == working) then
+            bucket = pinnedGroups[t.group.id] and promoted or active
+        end
         bucket[#bucket + 1] = t
     end
     if is_hub then
@@ -3878,6 +4133,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
             end
         end
     end
+    for _, t in ipairs(promoted) do pinned[#pinned + 1] = t end
     -- T3 sorts the snoozed shelf by wake time (soonest first).
     table.sort(snoozed, function(a9, b9)
         return tostring(a9.snoozedUntil or "") < tostring(b9.snoozedUntil or "")
@@ -3902,19 +4158,15 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
             end
             truncated = true
         end
-        for ti4, t in ipairs(shown) do
-            entries[#entries + 1] = { kind = "thread", t = t }
+        local totals = {}
+        for _, t in ipairs(list) do
+            if t.group then totals[t.group.id] = (totals[t.group.id] or 0) + 1 end
         end
+        appendGroups(self, entries, shown, name:lower(), searching, totals)
         if truncated then
             entries[#entries + 1] = { kind = "more", label = _("Show all ") .. #list, flag = flag_key, expand = true }
         elseif self[flag_key] and #list > cap_n then
             entries[#entries + 1] = { kind = "more", label = _("Show fewer"), flag = flag_key, expand = false }
-        end
-    end
-
-    local function add_thread_entries(list)
-        for ti3, t in ipairs(list) do
-            entries[#entries + 1] = { kind = "thread", t = t }
         end
     end
 
@@ -3938,23 +4190,23 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
     -- Pinned threads lead the list with no header (T3 shows the Pinned
     -- label only as a drag boundary, never in normal view).
     if #pinned > 0 then
-        add_thread_entries(pinned)
+        appendGroups(self, entries, pinned, "pinned", searching)
     end
 
-    add_thread_entries(active)
+    appendGroups(self, entries, active, "active", searching)
 
     if #working > 0 then
         entries[#entries + 1] = { kind = "section", label = "Working (" .. #working .. ")",
                                   flag = (not searching) and "_workingCollapsed" or nil }
         if searching or not self._workingCollapsed then
-            add_thread_entries(working)
+            appendGroups(self, entries, working, "working", searching)
         end
     end
     if #snoozed > 0 then
         entries[#entries + 1] = { kind = "section", label = "Snoozed (" .. #snoozed .. ")",
                                   flag = (not searching) and "_snoozedCollapsed" or nil }
         if searching or not self._snoozedCollapsed then
-            add_thread_entries(snoozed)
+            appendGroups(self, entries, snoozed, "snoozed", searching)
         end
     end
     -- SETTLED starts minimized; tapping its header expands it. The init
@@ -4136,6 +4388,11 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
                 tostring(e.t.settled or ""), tostring(e.t.pinned or ""),
                 table.concat(pi_parts, ","),
             }, "|")
+        elseif e.kind == "group" then
+            hash_parts[#hash_parts + 1] = "G:" .. e.key .. e.label .. e.badge .. tostring(e.collapsed) .. #e.members
+            for _, member in ipairs(e.members) do
+                hash_parts[#hash_parts + 1] = tostring(member._machineIndex) .. ":" .. member.threadId
+            end
         elseif e.kind == "section" then
             hash_parts[#hash_parts + 1] = "S:" .. tostring(e.label or "")
         elseif e.kind == "more" then
@@ -4544,6 +4801,8 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
     -- with provider icon(s) at right. No divider inside the block; the
     -- tappable area is the whole block.
     local function threadBlock(t)
+        local inset = t.group and grow(32) or 0
+        local content_w = content_w - inset
         local tid = t.threadId
         local icon_widgets, icons_w = providerIconWidgets(t)
         local highlight = t.waitingForInput or (t.unread and t.status == "completed")
@@ -4632,7 +4891,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
                     hold_thread_row(t)
                 end,
                 onSwipe = row_on_swipe(t),
-                slim_child,
+                inset > 0 and HorizontalGroup:new{ HorizontalSpan:new{ width = inset }, slim_child } or slim_child,
             }
         end
         local initials = t.projectInitials or ""
@@ -4747,7 +5006,7 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
                 hold_thread_row(t)
             end,
             onSwipe = row_on_swipe(t),
-            row_child,
+            inset > 0 and HorizontalGroup:new{ HorizontalSpan:new{ width = inset }, row_child } or row_child,
         }
     end
 
@@ -4760,6 +5019,35 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         section_bg = Blitbuffer.COLOR_GRAY_E or Blitbuffer.COLOR_WHITE
     end)
     local function sectionRow(e)
+        if e.kind == "group" then
+            local count_w, arrow_w = grow(#e.badge > 4 and 310 or 130), grow(60)
+            local title_w = content_w - count_w - arrow_w - 16
+            return SidebarRow:new{
+                dimen = Geom:new{ x = 0, y = 0, w = content_w, h = SECT_H },
+                actionWidth = grow(84),
+                onTap = function()
+                    local toggles = searching and self._searchGroupToggles or self._groupToggles
+                    toggles[e.key] = not toggles[e.key] or nil
+                    if not searching then
+                        local keys = {}
+                        for key in pairs(toggles) do keys[#keys + 1] = key end
+                        save_local_file(self._settingsDir .. self._storagePrefix .. "group-toggles.txt",
+                            table.concat(keys, "\n"))
+                    end
+                    closeSidebar(true)
+                    self:showThreads(nil, true)
+                end,
+                onHold = function() self:showGroupActions(e) end,
+                FrameContainer:new{
+                    bordersize = 0, padding = 8, margin = 0, radius = 0,
+                    HorizontalGroup:new{
+                        label_box(e.collapsed and "\226\128\186" or "\226\140\132", 18, arrow_w, true),
+                        label_box(trunc_w(e.label, title_w, 17), 17, title_w, true),
+                        label_box(e.badge .. "  ...", 15, count_w, false, "right"),
+                    },
+                },
+            }
+        end
         if e.flag then
             local toggle = self[e.flag] and "+" or "−"
             local content = FrameContainer:new{
@@ -4900,8 +5188,12 @@ function AgentCompanion:showThreads(auto, local_render, paint_first)
         -- Keep shelf headers (and waiting/more rows) with their first row:
         -- a header alone at a page bottom is a dead screenful.
         local keep_next = 0
-        if (e.kind == "section" or e.kind == "more" or e.kind == "waiting") and nxt then
+        if (e.kind == "section" or e.kind == "more" or e.kind == "waiting"
+            or (e.kind == "group" and not e.collapsed)) and nxt then
             keep_next = entryHeight(nxt, false)
+            if nxt.kind == "group" and not nxt.collapsed and entries[ei + 2] then
+                keep_next = keep_next + entryHeight(entries[ei + 2], false)
+            end
         end
         if cur_h + h + keep_next > avail and #cur > 0 then
             pages[#pages + 1] = cur
@@ -7171,6 +7463,7 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
             tostring(th.waitingOnTask or ""), tostring(th.running or ""), tostring(th.status or ""), tostring(th.waitingForInput or ""),
             tostring(th.settled or ""), tostring(th.snoozed or ""),
             tostring(th.pinned or ""), tostring(th.archived or ""),
+            type(th.group) == "table" and json.encode(th.group) or "",
             tostring(th.projectName or ""), tostring(th.ageLabel or ""),
             tostring(th.pendingBackgroundTasks or ""),
             tostring(th.contextTokens or ""), tostring(th.contextMaxTokens or ""),
@@ -8169,6 +8462,8 @@ function AgentCompanion:showThread(tid, page, subpageMode, fresh, quiet, local_o
                     self:showThreadActions({
                         threadId = tid,
                         title = th.title,
+                        parentThreadId = th.parentThreadId,
+                        group = type(th.group) == "table" and th.group or nil,
                         pinned = th.pinned,
                         settled = th.settled,
                         snoozed = th.snoozed,
@@ -10040,9 +10335,9 @@ function AgentCompanion:confirmForceStop(tid, after_fn)
     end
 end
 
-function AgentCompanion:newThreadFlow()
+function AgentCompanion:newThreadFlow(group, project_id)
     if self._ownerAgent and not self._machineChoiceForNew then
-        return self._ownerAgent:newThreadFlow()
+        return self._ownerAgent:newThreadFlow(group)
     end
     if self._machines and not self._machineChoiceForNew then
         local items, menu = {}, nil
@@ -10059,7 +10354,7 @@ function AgentCompanion:newThreadFlow()
                 session:_loadConnection(entry)
                 self._activeMachine = session
                 session._machineChoiceForNew = true
-                session:newThreadFlow()
+                session:newThreadFlow(group)
             end }
         end
         items[#items + 1] = { text = _("Cancel"), callback = function() UIManager:close(menu) end }
@@ -10079,6 +10374,11 @@ function AgentCompanion:newThreadFlow()
         return
     end
     local projects = data.projects or {}
+    if project_id then
+        for i = #projects, 1, -1 do
+            if projects[i].projectId ~= project_id then table.remove(projects, i) end
+        end
+    end
     if #projects == 0 then
         show_error(_("No projects found"))
         return
@@ -10095,8 +10395,8 @@ function AgentCompanion:newThreadFlow()
         items[#items + 1] = {
             text = label,
             callback = function()
-                -- Dialog opens next: keep "full" close, drop the gap.
-                UIManager:close(menu, "full")
+                -- Group destinations have already selected the project.
+                if menu then UIManager:close(menu, "full") end
                 do
                     local draft_text = ""
                     local function create_thread(selection, options)
@@ -10114,6 +10414,15 @@ function AgentCompanion:newThreadFlow()
                         UIManager:close(loading2)
                         if resp and resp.threadId then
                             draft_clear(self, "newthread-" .. pid)
+                            if group then
+                                local joined, err = self:fetchJson("POST", "/api/t/" .. resp.threadId .. "/action",
+                                    groupBody(group, nil), 60)
+                                if not joined or not joined.ok then
+                                    self:showThread(resp.threadId)
+                                    return show_error(_("Thread created. Group assignment failed: ")
+                                        .. tostring((joined and joined.note) or err))
+                                end
+                            end
                             show_note(tostring(resp.note or "Thread created"))
                             self:showThread(resp.threadId)
                         elseif resp then
@@ -10311,6 +10620,7 @@ function AgentCompanion:newThreadFlow()
             self:showThreads()
         end,
     }
+    if project_id then return items[1].callback() end
     local ok, merr = pcall(function()
         menu = Menu:new{
             title = _("New thread: pick project"),

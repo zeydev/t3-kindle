@@ -577,6 +577,54 @@ local function entry_index(kind, key, val)
     end
     return nil
 end
+;(function()
+    local g = { id = "g", name = "Reader" }
+    local other = { id = "other", name = "Reader" }
+    local rows = {
+        {threadId="a", title="Plain", section="active"},
+        {threadId="b", title="Background", section="working", group=g, _machineIndex=2},
+        {threadId="c", title="Other", section="active", group=other},
+        {threadId="d", title="Pin", section="pinned", pinned=true, group=g, _machineIndex=1},
+        {threadId="e", title="Later", section="snoozed", group=g},
+    }
+    _G.__fixture = {threads=rows}
+    local before = #records.classes
+    Agent:showThreads()
+    local e = Agent._sidebarEntries
+    check("Group pin crosses machines and keeps pinned member first",
+        e[1].kind=="group" and e[1].section=="pinned" and #e[1].members==2 and e[2].t==rows[4] and e[3].t==rows[2])
+    check("Same name, different group and groups first", e[4].group==other and e[6].t==rows[1])
+    check("Snoozed outline closed independently", e[8] and e[8].collapsed and not e[9])
+    local heading = rows_since(before)[1]
+    local requests, schedule = #records.http_requests, UIManagerStub.scheduleIn
+    UIManagerStub.scheduleIn = function() end -- keep the next background poll deferred
+    heading.onTap()
+    UIManagerStub.scheduleIn = schedule
+    check("Group tap hides members without a fetch", requests == #records.http_requests and Agent._sidebarEntries[1].collapsed and Agent._sidebarEntries[2].group==other)
+    heading.onHold()
+    local menu = last_of_class("Menu")
+    check("Group hold offers group actions", find_item(menu,"Unpin group") and find_item(menu,"Edit group")
+        and find_item(menu,"Ungroup threads"))
+    local saved = Agent._machineSession
+    local sent = {}
+    Agent._machineSession = function(_, index)
+        return { fetchJson = function(_, method, path, body)
+            sent[#sent+1] = index .. ":" .. method .. ":" .. path .. ":" .. body
+            return {ok=true}
+        end }
+    end
+    find_item(menu, "Settle group").callback()
+    Agent._machineSession = saved
+    check("Settle targets only the displayed members on their own machines",
+        #sent == 2 and sent[1]=="1:POST:/api/t/d/action:action=settle"
+        and sent[2]=="2:POST:/api/t/b/action:action=settle")
+    Agent._searchQuery = "reader"
+    _G.__fixture.threadIds = {}
+    Agent:showThreads()
+    check("Group name search opens matches even with empty server results",
+        Agent._sidebarEntries[2].t==rows[4] and not entry_index("thread","t",rows[1]))
+    Agent._searchQuery, Agent._groupToggles = nil, nil
+end)()
 Agent._settledExpanded = nil
 Agent._settledCollapsed = true
 Agent._settledCollapsedInit = true

@@ -171,6 +171,9 @@ with tempfile.TemporaryDirectory() as tmp:
     old = c._sync_version(100)
     assert old.startswith("h") and c._sync_version(101) == "101"
     assert c._sync_version(101) != old
+    grouped = {"threads": [dict(idle["threads"][0], group={"id": "g", "name": "Test"})], "seq": "100"}
+    c.cache["threads"] = (time.time(), grouped)
+    assert c._sync_version(100) != old
     active = {"threads": [{"threadId": "a", "status": "running"}], "seq": "100"}
     c.cache["threads"] = (time.time() - 5, active)
     with patch.object(c, "_swr_spawn") as refresh:
@@ -180,6 +183,21 @@ with tempfile.TemporaryDirectory() as tmp:
     assert c._sync_version(101, h._build_threads_payload) == "101"
     dispatched = []
     c.dispatch_command = lambda cmd: (True, dispatched.append(cmd) or "ok")
+    group = {"id": "g_1", "name": "Reader", "icon": {"kind": "emoji", "emoji": "A"}}
+    assert c.derive_section(dict(status="running", group=group)) == "active"
+    assert c.derive_section(dict(status="running", group=group, pinned=True)) == "pinned"
+    assert c.derive_section(dict(group=group, settled=True)) == "settled"
+    with patch.object(c, "dispatch_command", return_value=(True, "ok")) as send:
+        assert h.thread_action("a", "group", extra={"group": json.dumps(group), "expectedGroup": "null"})[0]
+        send.assert_called_once_with({"type": "thread.group.set", "threadId": "a",
+                                      "group": group, "expectedGroup": None})
+        assert h.thread_action("a", "group", extra={"group": "null", "expectedGroup": json.dumps(group)})[0]
+        assert send.call_args.args[0]["group"] is None and send.call_args.args[0]["expectedGroup"] == group
+        assert h.thread_action("a", "group", extra={"group": '{"name":"New"}', "expectedGroup": "null"})[0]
+        assert send.call_args.args[0]["group"]["id"]
+        for bad in ("", "[]", "{}", '{"id":"bad id","name":"x"}', json.dumps({"name": "x"*81})):
+            assert not h.thread_action("a", "group", extra={"group": bad, "expectedGroup": "null"})[0]
+        assert send.call_count == 3
     c._t3_ws_rpc = lambda *args, **kw: {}
     assert h.thread_action("a", "force_stop")[0]  # queued only
     db.execute("UPDATE orchestration_v2_projection_runs SET status='running' WHERE run_id='r2'")
@@ -217,6 +235,10 @@ with tempfile.TemporaryDirectory() as tmp:
             assert post(endpoint, fields, extra=5)[0] == 400
             assert post(endpoint, fields, extra=1048576)[0] == 413
         assert spawn.call_count == 2 and len(dispatched) == 1
+
+    code, result = post("t/a/action", {"action": "group", "group": "null", "expectedGroup": json.dumps(group)})
+    assert code == 200 and result["ok"] and dispatched[-1] == {
+        "type": "thread.group.set", "threadId": "a", "group": None, "expectedGroup": group}
 
     # /api/commands exposes a deduplicated, bounded catalog and no private paths.
     code, catalog = h.api_commands()
