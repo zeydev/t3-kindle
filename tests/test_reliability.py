@@ -111,6 +111,13 @@ with tempfile.TemporaryDirectory() as tmp:
     db.commit()
     assert c._search_threads("changed in place")["threadIds"] == ["b"]
     assert c._search_bodies["b"] is not stable
+    db.execute("ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN status")
+    db.executemany("INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?,?,?,?)",
+                   [("tools", n, "command_execution", '{"input":"npm test"}', "r", "completed")
+                    for n in (15, 16)])
+    db.commit()
+    steps = c._thread_turn_items("tools", 1, db)[0]
+    assert [step.get("ordinal") for step in steps] == [15, 16]
     db.execute("DROP TABLE orchestration_v2_projection_turn_items")
     assert c._search_threads("old content")["threadIds"] == ["a"]
     db.execute("DROP TABLE projection_thread_messages")
