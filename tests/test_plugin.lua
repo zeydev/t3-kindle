@@ -582,7 +582,7 @@ end
     local other = { id = "other", name = "Reader" }
     local rows = {
         {threadId="a", title="Plain", section="active"},
-        {threadId="b", title="Background", section="working", group=g, _machineIndex=2},
+        {threadId="b", title="Background", status="running", section="working", group=g, _machineIndex=2},
         {threadId="c", title="Other", section="active", group=other},
         {threadId="d", title="Pin", section="pinned", pinned=true, group=g, _machineIndex=1},
         {threadId="e", title="Later", section="snoozed", group=g},
@@ -601,6 +601,7 @@ end
     heading.onTap()
     UIManagerStub.scheduleIn = schedule
     check("Group tap hides members without a fetch", requests == #records.http_requests and Agent._sidebarEntries[1].collapsed and Agent._sidebarEntries[2].group==other)
+    check("Collapsed group reports its running member", Agent._sidebarEntries[1].badge=="Working")
     heading.onHold()
     local menu = last_of_class("Menu")
     check("Group hold offers group actions", find_item(menu,"Unpin group") and find_item(menu,"Edit group")

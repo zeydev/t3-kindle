@@ -3367,7 +3367,7 @@ function AgentCompanion:showGroupActions(e)
     if self._groupIcons[g.id] then
         g = { id = g.id, name = g.name, icon = self._groupIcons[g.id] }
     end
-    for _, t in ipairs(self._sidebarData.threads) do
+    for memberIndex, t in ipairs(self._sidebarData.threads) do
         if t.group and t.group.id == g.id then
             all[#all + 1] = t
             if t.pinned then pins[#pins + 1] = t end
@@ -3377,7 +3377,7 @@ function AgentCompanion:showGroupActions(e)
         local loading = InfoMessage:new{ text = _("Working...") }
         UIManager:show(loading)
         local done, failure = 0, nil
-        for _, t in ipairs(rows) do
+        for memberIndex, t in ipairs(rows) do
             local session = self
             if t._machineIndex then session = self:_machineSession(t._machineIndex) end
             if not session then failure = _("Machine unavailable") break end
@@ -3394,7 +3394,7 @@ function AgentCompanion:showGroupActions(e)
         if failure then show_error(done .. "/" .. #rows .. " updated. " .. tostring(failure)) end
     end
     local items, destinations, seen = {}, {}, {}
-    for _, t in ipairs(all) do
+    for memberIndex, t in ipairs(all) do
         local pid, index = t.projectId, t._machineIndex
         local key = tostring(index) .. ":" .. tostring(pid)
         if pid and not seen[key] then
@@ -3764,7 +3764,7 @@ end
 -- initially closed outlines. Pinned and Active share their toggle.
 local function groupStatus(members)
     local best, label = 99, nil
-    for _, t in ipairs(members) do
+    for memberIndex, t in ipairs(members) do
         local rank, text
         if t.waitingKind == "user_input" then rank, text = 1, _("Needs input")
         elseif t.waitingForInput then rank, text = 2, _("Approval")
