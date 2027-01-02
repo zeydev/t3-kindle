@@ -237,6 +237,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for endpoint in ("threads", "t/a/send"):
             code, result = post(endpoint, {"projectId": "demo", "text": msg})
             assert code == 200 and result["ok"]
+            assert ("--generate-title" in spawn.call_args.args[0]) == (endpoint == "threads")
             if endpoint.endswith("/send"):
                 projected = c._summarize_item("user_message", "completed", {"text": msg})
                 assert result["promptDigest"] == projected["promptDigest"]
@@ -251,6 +252,11 @@ with tempfile.TemporaryDirectory() as tmp:
             assert post(endpoint, fields, extra=5)[0] == 400
             assert post(endpoint, fields, extra=1048576)[0] == 413
         assert spawn.call_count == 2 and len(dispatched) == 1
+        code, result = post("threads", {"projectId": "demo", "text": msg, "title": "Chosen name"})
+        assert code == 200 and result["ok"]
+        args = spawn.call_args.args[0]
+        assert "--generate-title" not in args and args[args.index("--title") + 1] == "Chosen name"
+        print("PASS automatic titles only for new chats without an explicit name")
 
     code, result = post("t/a/action", {"action": "group", "group": "null", "expectedGroup": json.dumps(group)})
     assert code == 200 and result["ok"] and dispatched[-1] == {

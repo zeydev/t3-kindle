@@ -3714,6 +3714,9 @@ class H(BaseHTTPRequestHandler):
                 title = (form.get("title") or "").strip()[:256]
                 if title:
                     cargs += ["--title", title]
+                else:
+                    # Without this opt-in the CLI keeps the prompt's first line.
+                    cargs.append("--generate-title")
                 prov = (form.get("provider") or "").strip()[:256]
                 model = (form.get("model") or "").strip()[:256]
                 if prov and model:
