@@ -55,6 +55,11 @@ local Menu = make_class("Menu")
 local VerticalGroup = make_class("VerticalGroup")
 local CenterContainer = make_class("CenterContainer")
 local FrameContainer = make_class("FrameContainer")
+function FrameContainer:getSize()
+    local child = self[1]:getSize()
+    local edge = 2 * ((self.padding or 0) + (self.bordersize or 0))
+    return { w = child.w + edge, h = child.h + edge }
+end
 local ButtonTable = make_class("ButtonTable")
 
 local ScrollTextWidget = make_class("ScrollTextWidget")
@@ -510,9 +515,19 @@ end
 for _, want in ipairs({ "Back", "Reload" }) do
     check("T4i button present: " .. want, btn_texts[want] == true)
 end
+function row_test.control_text(root, label, text)
+    if root.buttonLabel == label then
+        local child = root[1][1]
+        return (child.text or child[#child].text) == text
+    end
+    for _, child in ipairs(root) do
+        if row_test.control_text(child, label, text) then return true end
+    end
+    return false
+end
 check("Model opens independently without a chevron or unsupported effort",
     Agent:_findButton(top, "Model") and not Agent:_findButton(top, "Effort")
-    and last_of_class("TextWidget").text == "M1")
+    and row_test.control_text(top, "Model", "M1"))
 check("T4i1 composer box present, Message button moved off the button bar",
     find_box("Message...") ~= nil and btn_texts["Message"] ~= true)
 check("T4i2 Older/Newer/Threads/Close scrapped in thread (Back + book paging)",
@@ -577,6 +592,55 @@ local function entry_index(kind, key, val)
     end
     return nil
 end
+;(function()
+    local g = { id = "g", name = "Reader" }
+    local other = { id = "other", name = "Reader" }
+    local rows = {
+        {threadId="a", title="Plain", section="active"},
+        {threadId="b", title="Background", status="running", section="working", group=g, _machineIndex=2},
+        {threadId="c", title="Other", section="active", group=other},
+        {threadId="d", title="Pin", section="pinned", pinned=true, group=g, _machineIndex=1},
+        {threadId="e", title="Later", section="snoozed", group=g},
+    }
+    _G.__fixture = {threads=rows}
+    local before = #records.classes
+    Agent:showThreads()
+    local e = Agent._sidebarEntries
+    check("Group pin crosses machines and keeps pinned member first",
+        e[1].kind=="group" and e[1].section=="pinned" and #e[1].members==2 and e[2].t==rows[4] and e[3].t==rows[2])
+    check("Same name, different group and groups first", e[4].group==other and e[6].t==rows[1])
+    check("Snoozed outline closed independently", e[8] and e[8].collapsed and not e[9])
+    local heading = rows_since(before)[1]
+    local requests, schedule = #records.http_requests, UIManagerStub.scheduleIn
+    UIManagerStub.scheduleIn = function() end -- keep the next background poll deferred
+    heading.onTap()
+    UIManagerStub.scheduleIn = schedule
+    check("Group tap hides members without a fetch", requests == #records.http_requests and Agent._sidebarEntries[1].collapsed and Agent._sidebarEntries[2].group==other)
+    check("Collapsed group reports its running member", Agent._sidebarEntries[1].badge=="Working")
+    heading.onHold()
+    local menu = last_of_class("Menu")
+    check("Group hold offers group actions", find_item(menu,"Unpin group") and find_item(menu,"Edit group")
+        and find_item(menu,"Ungroup threads"))
+    local saved = Agent._machineSession
+    local sent = {}
+    Agent._machineSession = function(_, index)
+        return { fetchJson = function(_, method, path, body)
+            sent[#sent+1] = index .. ":" .. method .. ":" .. path .. ":" .. body
+            return {ok=true}
+        end }
+    end
+    find_item(menu, "Settle group").callback()
+    Agent._machineSession = saved
+    check("Settle targets only the displayed members on their own machines",
+        #sent == 2 and sent[1]=="1:POST:/api/t/d/action:action=settle"
+        and sent[2]=="2:POST:/api/t/b/action:action=settle")
+    Agent._searchQuery = "reader"
+    _G.__fixture.threadIds = {}
+    Agent:showThreads()
+    check("Group name search opens matches even with empty server results",
+        Agent._sidebarEntries[2].t==rows[4] and not entry_index("thread","t",rows[1]))
+    Agent._searchQuery, Agent._groupToggles = nil, nil
+end)()
 Agent._settledExpanded = nil
 Agent._settledCollapsed = true
 Agent._settledCollapsedInit = true
@@ -1402,22 +1466,28 @@ check("T29 driver=codex instance shows effort menu",
     menu_item_with(effort_menu29, "Default") ~= nil
     and menu_item_with(effort_menu29, "high") ~= nil)
 
--- T30: "Snooze until tonight" computes a UTC 22:00 instant (no TZ shift).
-Agent:showThreadActions({ threadId = "t1", title = "Snooze Test",
-                          pinned = false, settled = false, snoozed = false })
-local amenu30 = last_of_class("Menu")
-local snooze_item30 = amenu30 and find_item(amenu30, "Snooze until tonight")
-if snooze_item30 then snooze_item30.callback() end
-local req30 = records.http_requests[#records.http_requests] or {}
-local body30 = tostring(req30.body or "")
-_t30now = os.time()
-_t30d = os.date("*t", _t30now)
-_t30delta = 22 * 3600 - (_t30d.hour * 3600 + _t30d.min * 60 + _t30d.sec)
-if _t30delta <= 0 then _t30delta = _t30delta + 86400 end
-_t30exp = os.date("!%H:%M:%SZ", _t30now + _t30delta):gsub(":", "%%3A")
-check("T30 snooze tonight targets 22:00 local time",
-    body30:find("snoozeUntil=", 1, true) ~= nil
-    and body30:find(_t30exp, 1, true) ~= nil, body30)
+-- T30: local calendar presets must stay correct before 9am and at month end.
+;(function()
+    local clock = os.time
+    local now = clock{year=2026,month=12,day=31,hour=7,min=30,sec=0}
+    os.time = function(d) if d then return clock(d) end return now end
+    local function menu()
+        Agent:showThreadActions({threadId="t1", title="Snooze Test"})
+        return last_of_class("Menu")
+    end
+    local function targets(label, year, month, day, hour)
+        local item = assert(find_item(menu(), label))
+        item.callback()
+        local expected = os.date("!%Y-%m-%dT%H:%M:%SZ", clock{
+            year=year,month=month,day=day,hour=hour,min=0,sec=0}):gsub(":", "%%3A")
+        return records.http_requests[#records.http_requests].body:find("snoozeUntil=" .. expected, 1, true)
+    end
+    check("T30 snooze tonight targets 22:00 local time", targets("until tonight",2026,12,31,22))
+    check("Tomorrow before 9am still means next day", targets("until tomorrow",2027,1,1,9))
+    now = clock{year=2026,month=12,day=31,hour=23,min=30,sec=0}
+    check("Past tonight preset is hidden", not find_item(menu(),"until tonight"))
+    os.time = clock
+end)()
 
 -- T31: showThread reports fetch success/failure to the live-tail poll.
 -- (Use an uncached thread id: with a cached page the paint-first path
@@ -1607,7 +1677,7 @@ do
         and not strip.text:find("GPT X", 1, true) and not strip.text:find("Codex", 1, true))
     local effort = Agent:_findButton(top39, "Effort")
     check("Independent model and effort controls", effort and Agent:_findButton(top39, "Model")
-        and last_of_class("TextWidget").text == "High")
+        and row_test.control_text(top39, "Effort", "High"))
     local requests = #records.http_requests
     effort.callback()
     local menu = last_of_class("Menu")
@@ -2461,6 +2531,46 @@ do
     Agent:showThread("timers", nil, "last", nil, true)
     check("Optimistic expiry uses send timestamp", #_G.__fixture.items == 1)
 
+    -- T3 names the chat while its first response is still streaming.
+    timers = {}
+    local placeholder = detail(2)
+    placeholder.thread.title, placeholder.thread.running = "New thread", true
+    placeholder.thread.liveActivity, placeholder.thread.liveActivityKind = "Starting", "tool"
+    Agent._sidebarData = {threads={{threadId="new", title="New thread"}}}
+    _G.__fixture = placeholder
+    assert(Agent:showThread("new", nil, "last", true))
+    UIManagerStub._window_stack = {{widget=Agent._lastThreadWidget}}
+    local named = detail(2)
+    named.thread.title, named.thread.running = "Generated title", true
+    named.thread.liveVersion, named.thread.liveActivity = "v2", "Reading"
+    _G.__fixture_fn = function(url)
+        if url:find("/new/live", 1, true) then
+            return {version="v2", title="Generated title", running=true, activityKind="tool", activity="Reading"}
+        end
+        if url:find("/api/sync", 1, true) then return {version="v2"} end
+        return named
+    end
+    tick(2)
+    check("Streaming activity cannot swallow the generated title",
+        row_test.has_text(Agent._lastThreadWidget, "Generated title"))
+    check("Back uses the generated title immediately", Agent._sidebarData.threads[1].title=="Generated title")
+    _G.__fixture_fn = nil
+    UIManagerStub._window_stack = {{widget=Agent._lastThreadWidget}}
+    Agent:_findButton(Agent._lastThreadWidget, "Back").callback()
+    Agent._sidebarData.threads[1].title = "Renamed from desktop"
+    assert(Agent:showThread("new"))
+    check("Cached reopen respects a newer sidebar name",
+        row_test.has_text(Agent._lastThreadWidget, "Renamed from desktop"))
+    timers = {}
+    _G.__fixture = detail(1)
+    assert(Agent:showThread("new", 1, nil, true))
+    UIManagerStub._window_stack = {{widget=Agent._lastThreadWidget}}
+    _G.__fixture = {version="v3", title="Named while reading"}
+    tick(2)
+    check("A rename updates older history without jumping to the tail",
+        Agent._threadDisplayKey=="new:1" and row_test.has_text(Agent._lastThreadWidget,"Named while reading")
+        and Agent._threadDataCache["new:last"].data.thread.title=="Named while reading")
+    UIManagerStub._window_stack = nil
     Agent._searchQuery = "Timers"
     _G.__fixture = { contentOk = false, threadIds = { "timers" } }
     Agent:showThreads(nil, true)
@@ -2651,6 +2761,47 @@ local function screen_matrix()
             page = Agent._lastThreadWidget
         end
         check(name .. "reverse navigation", contains(page, "START"))
+
+        local long = string.rep("WWWWW ", 30) .. "\nsecond\r\nthird"
+        local wide = {threadId="wide", title="Wide " .. long, projectName="Repo " .. long,
+            projectInitials="WW", section="active", unread=true, status="completed",
+            group={id="wide",name="Group " .. string.rep("W",70)}, providerIcons={"a","b","c","d"}}
+        Agent._sidebarPage, Agent._swipedTid = 1, "wide"
+        Agent._sidebarData = {threads={wide}}
+        local start = #records.classes
+        Agent:showThreads(nil,true)
+        local row = row_test.find_row(rows_since(start), "Wide ")
+        local heading = row_test.find_row(rows_since(start), "Group ")
+        local function bounded(prefix)
+            local w = textbox_with(prefix, start)
+            return w and w._class_name=="TextWidget" and w.max_width and w.max_width > 0
+                and not w.text:find("[\r\n]")
+        end
+        if device.dpad then
+            Agent._sidebarWidget:onT3Choose()
+            local choices = last_of_class("Menu")
+            check(name .. "group actions and usage accessible without touch",
+                find_item(choices,"Group actions") and find_item(choices,"Usage"))
+            UIManagerStub:close(choices)
+        end
+        check(name .. "bounded group and thread labels", bounded("Wide ") and bounded("Repo ") and bounded("Group "))
+        check(name .. "swiped group content fits the touch target", row and row[1]:getSize().w <= row.dimen.w
+            and row[1]:getSize().h <= row.dimen.h)
+        check(name .. "group content fits the touch target", heading and heading[1]:getSize().h <= heading.dimen.h)
+        Agent._swipedTid = nil
+        local slim = {threadId="slim", title="Slim " .. long, section="snoozed", snoozed=true,
+            providerIcons={"a","b","c","d"}, snoozedUntil="9999-12-31T23:59:59Z"}
+        Agent._sidebarData = {threads={slim}}
+        start = #records.classes
+        Agent:showThreads(nil,true)
+        local slimRow = row_test.find_row(rows_since(start), "Slim ")
+        check(name .. "long snoozed title fits", bounded("Slim ") and slimRow
+            and slimRow[1]:getSize().w <= slimRow.dimen.w and slimRow[1]:getSize().h <= slimRow.dimen.h)
+        local large = {thread={title="Chat " .. long,status="completed",projectName="Repo " .. long},
+            items={{kind="assistant",text="Last response"}}}
+        Agent:showThread("long",nil,"last",true,true,large)
+        check(name .. "long chat title leaves room for the reply and controls",
+            bounded("Chat ") and contains(Agent._lastThreadWidget,"Last response") and fits(Agent._lastThreadWidget[1]))
     end
     local tail = { thread = { title = string.rep("Wide title ", 30), running = true,
         liveActivity = string.rep("Working ", 40), status = "running", model = "test" },
@@ -2692,12 +2843,15 @@ local function machine_tests()
     local function fixture_all(url)
         local is_mac = url:find("100.64.0.7", 1, true) ~= nil
         local version = is_mac and "mac-v1" or "desk-v1"
+        if url:find("/api/search?", 1, true) then
+            return {threadIds=is_mac and {"shared"} or {}, contentOk=true}
+        end
         if url:find("/api/sync", 1, true) then
             return { version = version }
         end
         if url:find("/api/threads", 1, true) then
             if is_mac then
-                return { seq = version, threads = {
+                return { seq = "147", threads = {
                     { threadId = "thread-mac-1", title = "Mac work", projectName = "MacProj",
                       projectInitials = "MP", section = "active", status = "completed",
                       ageLabel = "now", providerIcons = { "codex" } },
@@ -2780,6 +2934,8 @@ local function machine_tests()
     for _, e in ipairs(Agent._sidebarEntries or {}) do
         if e.kind == "thread" and e.t then by_id[e.t.threadId] = e.t end
     end
+    check("A numeric payload sequence cannot replace the machine sync digest",
+        Agent._syncVersion == Agent:_syncFetch())
     check("Merged thread list includes both machines", by_id["thread-desk-1"] ~= nil
         and by_id["thread-mac-1"] ~= nil)
     check("Merged thread rows carry machine names",
@@ -2835,6 +2991,9 @@ local function machine_tests()
             .. " widget=" .. tostring(mac._lastThreadWidget ~= nil)
             .. " info=" .. tostring(last_infomessage_text()))
 
+    local generation = mac._threadSyncGen
+    Agent:onResume()
+    check("Wake restarts the open machine's thread", mac._threadSyncGen == generation + 1)
     local machine_link = nil
     for i = classes_before + 1, #records.classes do
         local o = records.classes[i]
@@ -2892,6 +3051,42 @@ local function machine_tests()
     check("Reopening T3 Kindle returns to all machines", Agent._machineFilter == nil
         and all_desk and all_mac)
 
+    local same = {threads={
+        {threadId="shared", title="Left", _machineIndex=1,_machineName="Desk"},
+        {threadId="shared", title="Right", _machineIndex=2,_machineName="Mac"},
+    }}
+    Agent._sidebarData, Agent._searchQuery = same,"needle"
+    Agent:showThreads(nil,true)
+    check("Message search scopes duplicate IDs to the matching machine",
+        #Agent._sidebarEntries==1 and Agent._sidebarEntries[1].t==same.threads[2])
+    local calls = #records.http_requests
+    Agent:showThreads(nil,true)
+    check("Paging machine results uses the search snapshot", #records.http_requests==calls)
+    Agent._machineFilter = 1
+    Agent:showThreads(nil,true)
+    check("Filtered search queries only the selected machine", #records.http_requests==calls+1
+        and records.http_requests[calls+1].auth=="Bearer desk-key" and not Agent._sidebarEntries[1].t)
+    Agent._machineFilter, Agent._searchQuery = nil,nil
+    Agent._swipedTid = "2:shared"
+    local start = #records.classes
+    Agent:showThreads(nil,true)
+    local rows = rows_since(start)
+    check("Swipe actions remain on a single machine", row_test.has_text(row_test.find_row(rows,"Right"),"Settle")
+        and not row_test.has_text(row_test.find_row(rows,"Left"),"Settle"))
+    Agent._swipedTid = nil
+    local old_fetch, old_sync = mac.fetchJson, mac._syncFetch
+    mac.fetchJson = function() return nil, "offline" end
+    mac._syncFetch = function() return nil, false, "offline" end
+    Agent._machineFilter = 2
+    Agent:showThreads()
+    check("Offline machine has an explicit empty state", Agent._sidebarEntries[1].label=="Machine offline"
+        and Agent._syncLabel=="Some machines offline")
+    mac.fetchJson, mac._syncFetch = old_fetch, old_sync
+    Agent._machineFilter = nil
+    _G.__http_ok = false
+    local version, reachable = Agent:_syncFetch()
+    check("All machines offline cannot look synced", not version and not reachable)
+    _G.__http_ok = true
     Agent._machines[2].proxy = "broken"
     before = #records.http_requests
     Agent:openMachine(true)
